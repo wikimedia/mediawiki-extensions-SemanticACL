@@ -145,9 +145,17 @@ class SemanticACL {
 			$accessible = true;
 
 			/* Check if the current user has permission to view that item.
-			 * Disable the handling of caching so we can do it ourselves.
+			 * hasPermission() disables caching of the embedding page whenever
+			 * the verdict can vary by viewer (a whitelisted viewer sees the
+			 * row, others do not). That covers restrictions the result
+			 * carries itself as well as inherited ones — a subpage under a
+			 * cascading parent, a talk page following its subject — which
+			 * leave no ___VISIBLE value on the result. Only ___VISIBLE
+			 * matters for a 'read' check; an edit restriction (___EDITABLE)
+			 * never changes what a reader sees in a query result, so it does
+			 * not disable caching of the embedding page.
 			 */
-			if ( !static::hasPermission( $title, 'read', $user, false ) ) {
+			if ( !static::hasPermission( $title, 'read', $user, true ) ) {
 				// That item is not always visible, disable caching.
 				static::disableCaching();
 				$accessible = false;
@@ -155,27 +163,6 @@ class SemanticACL {
 				// That item is not always visible, disable caching.
 				static::disableCaching();
 				$accessible = false;
-			} else {
-				$semanticData = $store->getSemanticData( $result );
-
-				/* Look for a visibility restriction in the page's list of
-				 * properties. Only ___VISIBLE can make the result list vary
-				 * by viewer (a whitelisted viewer sees the row, others do
-				 * not); an edit restriction (___EDITABLE) never changes what
-				 * a reader sees in a query result, so it must not disable
-				 * caching of the embedding page. */
-				foreach ( $semanticData->getProperties() as $property ) {
-					if ( $property->getKey() === '___VISIBLE' ) {
-						foreach ( $semanticData->getPropertyValues( $property ) as $dataItem ) {
-							// If this is a not a public item.
-							if ( $dataItem->getSerialization() !== 'public' ) {
-								// That item is not always visible, disable caching.
-								static::disableCaching();
-								break 2;
-							}
-						}
-					}
-				}
 			}
 
 			if ( $accessible ) {
@@ -361,8 +348,11 @@ class SemanticACL {
 		$parser->setFunctionHook( 'SEMANTICACL_PRIVATE_LINK', __CLASS__ . '::getPrivateLink' );
 	}
 
-	/** @var string The key used for the private link. */
-	private static $_key = '';
+	/**
+	 * @var string[] The keys defined by the private link function calls made
+	 *   since the list was last reset.
+	 */
+	private static array $_keys = [];
 
 	/** @var array Permission cache to avoid repeated expensive SMW store lookups. */
 	private static array $_permissionCache = [];
@@ -397,7 +387,7 @@ class SemanticACL {
 		/* Save the key. If this function is called within hasPermission() through template
 		 * expansion, it will be used to confirm access using a private link.
 		 */
-		self::$_key = $key;
+		self::$_keys[] = $key;
 
 		return $parser->getTitle()->getFullURL( [ self::URL_ARG_NAME => urlencode( $key ) ] );
 	}
@@ -637,7 +627,7 @@ class SemanticACL {
 					}
 
 					/* Expand all the templates in the accessed page to retrieve
-					 * the magic word. It will be stored in self::$_key and set
+					 * the magic word. It will be stored in self::$_keys and set
 					 * there by the getPrivateLink() parser hook.
 					 */
 					// Use a new parser to avoid interfering with the current parser.
@@ -660,21 +650,34 @@ class SemanticACL {
 					/* Clear any key left over from an earlier parse in this
 					 * request (e.g. another page's private link function),
 					 * so only a key defined by the page being checked can
-					 * ever match. */
-					self::$_key = '';
+					 * ever match. The keys collected so far are put back
+					 * afterwards: this check may itself run in the middle of
+					 * another page's check (a transclusion being expanded). */
+					$outerKeys = self::$_keys;
+					self::$_keys = [];
 
-					$text = $parser->recursivePreprocess(
-						$content->getText(),
-						$title,
-						$parser->getOptions()
-					);
+					try {
+						$text = $parser->recursivePreprocess(
+							$content->getText(),
+							$title,
+							$parser->getOptions()
+						);
+
+						// The key should have been set during page parsing and template expansion.
+						$keys = array_unique( self::$_keys );
+					} finally {
+						// Clear the keys to prevent them from leaking to subsequent permission checks.
+						self::$_keys = $outerKeys;
+					}
 
 					$query = RequestContext::getMain()->getRequest()->getQueryValues();
 
-					// The key should have been set during page parsing and template expansion.
-					$key = self::$_key;
-					// Clear the key to prevent it from leaking to subsequent permission checks.
-					self::$_key = '';
+					/* The page must define exactly one key. The function can
+					 * be called from anything the page transcludes, so if the
+					 * last call simply won, whoever can edit one of those
+					 * templates or modules could add a key of their own and
+					 * read the page with it. Conflicting keys grant nothing. */
+					$key = count( $keys ) === 1 ? reset( $keys ) : '';
 
 					// The key must be a certain length.
 					if (
