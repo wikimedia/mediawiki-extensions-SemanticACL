@@ -4,6 +4,17 @@ All notable changes to the SemanticACL extension are documented in this file.
 
 ## Unreleased
 
+* Fix a private-link key added by a transcluded template or module
+  granting access to the page: the last `{{#SEMANTICACL_PRIVATE_LINK:}}`
+  call won, so whoever could edit a template used by a key-protected
+  page could read it with a key of their own. A page must now define
+  exactly one key (repeating the same key, or setting it through a
+  template parameter, still works); conflicting keys grant nothing
+* Fix restricted subpages leaking through the parser cache of pages
+  embedding SMW queries: a result whose restriction is inherited (a
+  subpage under a cascading parent, a talk page following its subject)
+  did not disable caching, so a rendering made for a user allowed to
+  see it could be served to everyone
 * Fix a fatal error (`Call to undefined method Article::getFile()`) when
   checking the public images category of a file page whose `Article`
   was replaced by another extension through the `ArticleFromTitle` hook
