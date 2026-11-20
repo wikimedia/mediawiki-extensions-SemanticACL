@@ -51,7 +51,8 @@
 		"BadImage": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onBadImage",
 		"BeforeParserFetchTemplateRevisionRecord": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onBeforeParserFetchTemplateRevisionRecord",
 		"getUserPermissionsErrors": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onGetUserPermissionsErrors",
-		"ParserFirstCallInit": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onParserFirstCallInit"
+		"ParserFirstCallInit": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onParserFirstCallInit",
+		"ParserOptionsRegister": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onParserOptionsRegister"
 	},
 	"MessagesDirs": {
 		"SemanticACL": [

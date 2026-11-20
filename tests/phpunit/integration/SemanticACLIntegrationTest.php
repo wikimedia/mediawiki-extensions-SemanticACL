@@ -6,6 +6,9 @@ use MediaWiki\Content\WikitextContent;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\Extension\SemanticACL\SemanticACL;
+use MediaWiki\Page\Article;
+use MediaWiki\Parser\Parser;
+use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Request\FauxRequest;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Title\Title;
@@ -1001,6 +1004,35 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		$this->assertTrue( $hookResult );
 	}
 
+	/**
+	 * Another extension may swap the file page's Article for a plain one
+	 * through the ArticleFromTitle hook (ApprovedRevs does for approvable
+	 * pages), which has no getFile(). The category check must not depend on
+	 * the Article class.
+	 */
+	public function testCategorizedImageCheckSurvivesArticleFromTitleOverride(): void {
+		$GLOBALS['wgSemanticACLPublicImagesCategory'] = 'Public images';
+
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '.png', NS_FILE );
+		$this->createPage( $title, '[[Category:Public images]] A properly categorized image.' );
+
+		$this->setTemporaryHook(
+			'ArticleFromTitle',
+			static function ( $hookTitle, &$article ) {
+				$article = new Article( $hookTitle );
+			}
+		);
+
+		$user = $this->getMutableTestUser()->getUser();
+		RequestContext::getMain()->setUser( $user );
+
+		$bad = false;
+		$hookResult = TestableSemanticACL::onBadImage( $title->getDBkey(), $bad );
+
+		$this->assertFalse( $bad, 'Categorized image should not be marked as bad' );
+		$this->assertTrue( $hookResult );
+	}
+
 	// --- Template render denial tests ---
 
 	/**
@@ -1452,6 +1484,97 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		);
 
 		$this->assertFalse( $result, 'Anonymous user without key should be denied' );
+	}
+
+	// --- Parser revision lookup tests (Lua modules, parser functions) ---
+
+	/**
+	 * Reading another page through the parser's current revision lookup
+	 * (which does not run BeforeParserFetchTemplateRevisionRecord) must not
+	 * return a page the current user cannot read.
+	 */
+	public function testParserRevisionLookupDeniedToAnonymous(): void {
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $title, '[[Visible to::users]] Top secret content.' );
+
+		RequestContext::getMain()->setUser( $this->getAnonUser() );
+		$this->enableBaseClassAcl();
+
+		try {
+			$parser = $this->getServiceContainer()->getParserFactory()->create();
+			$parser->startExternalParse(
+				Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Host' ),
+				ParserOptions::newFromAnon(),
+				Parser::OT_HTML
+			);
+
+			$this->assertNull( $parser->fetchCurrentRevisionRecordOfTitle( $title ) );
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+	}
+
+	/**
+	 * A user allowed to read the page still gets its revision.
+	 */
+	public function testParserRevisionLookupAllowedForRegisteredUser(): void {
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $title, '[[Visible to::users]] Top secret content.' );
+
+		$user = $this->getTestUser()->getUser();
+		RequestContext::getMain()->setUser( $user );
+		$this->enableBaseClassAcl();
+
+		try {
+			$parser = $this->getServiceContainer()->getParserFactory()->create();
+			$parser->startExternalParse(
+				Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Host' ),
+				ParserOptions::newFromUser( $user ),
+				Parser::OT_HTML
+			);
+
+			$this->assertNotNull( $parser->fetchCurrentRevisionRecordOfTitle( $title ) );
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+	}
+
+	/**
+	 * A Lua module must not be able to read a restricted page with
+	 * mw.title:getContent() on behalf of a user who cannot read it.
+	 */
+	public function testLuaGetContentDeniedToAnonymous(): void {
+		$this->markTestSkippedIfExtensionNotLoaded( 'Scribunto' );
+
+		$restricted = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $restricted, '[[Visible to::users]] Top secret content.' );
+
+		$module = Title::newFromText( 'Module:SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage(
+			$module,
+			"local p = {}\n" .
+			"function p.read( frame )\n" .
+			"\treturn mw.title.new( frame.args[1] ):getContent() or 'NOTHING READ'\n" .
+			"end\n" .
+			"return p\n"
+		);
+
+		RequestContext::getMain()->setUser( $this->getAnonUser() );
+		$this->enableBaseClassAcl();
+
+		try {
+			$parser = $this->getServiceContainer()->getParserFactory()->create();
+			$html = $parser->parse(
+				'{{#invoke:' . $module->getText() . '|read|' . $restricted->getPrefixedText() . '}}',
+				Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Host' ),
+				ParserOptions::newFromAnon()
+			)->getRawText();
+
+			$this->assertStringContainsString( 'NOTHING READ', $html );
+			$this->assertStringNotContainsString( 'Top secret content', $html );
+		} finally {
+			$this->disableBaseClassAcl();
+		}
 	}
 
 	// --- SMW query result filtering tests ---
