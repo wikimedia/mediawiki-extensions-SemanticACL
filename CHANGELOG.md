@@ -4,6 +4,16 @@ All notable changes to the SemanticACL extension are documented in this file.
 
 ## Unreleased
 
+* Fix a fatal error (`Call to undefined method Article::getFile()`) when
+  checking the public images category of a file page whose `Article`
+  was replaced by another extension through the `ArticleFromTitle` hook
+  (e.g. ApprovedRevs on approvable file pages)
+* Fix restricted pages being readable through the parser's current
+  revision lookup, which bypassed the ACLs: a Lua module could return
+  the wikitext of any page with `mw.title:getContent()`, and
+  `{{PAGESIZE:}}`, `{{REVISIONUSER:}}` and similar parser functions
+  exposed metadata. Those lookups now treat a page the current user
+  cannot read as missing
 * Add `SemanticACL::enforceInCliMode()` so maintenance scripts can opt in
   to ACL checks, which are skipped in command line mode by default (e.g. a
   sitemap generator excluding pages anonymous users cannot read)

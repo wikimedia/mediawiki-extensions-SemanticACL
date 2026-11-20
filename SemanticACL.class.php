@@ -23,6 +23,7 @@ use MediaWiki\Content\WikitextContent;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Html\Html;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Page\PageIdentity;
 use MediaWiki\Parser\Parser;
 use MediaWiki\Revision\MutableRevisionRecord;
 use MediaWiki\Revision\SlotRecord;
@@ -273,6 +274,61 @@ class SemanticACL {
 		$revRecord->setContent( SlotRecord::MAIN, new WikitextContent( $wikitext ) );
 
 		return true;
+	}
+
+	/**
+	 * The callback that fetched current revisions before this extension took
+	 * over, see onParserOptionsRegister().
+	 *
+	 * @var callable|null
+	 */
+	private static $_revisionRecordCallback = null;
+
+	/**
+	 * Route the parser's current revision lookups through the ACLs.
+	 *
+	 * BeforeParserFetchTemplateRevisionRecord only covers transclusions.
+	 * Anything else reading another page during a parse goes straight to
+	 * Parser::fetchCurrentRevisionRecordOfTitle(): Scribunto's
+	 * mw.title:getContent(), but also {{PAGESIZE:}}, {{REVISIONUSER:}} and
+	 * the like. Replacing the default callback covers all of them.
+	 *
+	 * @param array &$defaults Default values of the parser options
+	 * @param array &$inCacheKey Options fragmenting the parser cache
+	 * @param array &$lazyLoad Lazy-initialized options
+	 */
+	public static function onParserOptionsRegister( &$defaults, &$inCacheKey, &$lazyLoad ) {
+		// Keep the previous callback so it still does the actual fetching.
+		self::$_revisionRecordCallback = $defaults['currentRevisionRecordCallback']
+			?? [ Parser::class, 'statelessFetchRevisionRecord' ];
+		$defaults['currentRevisionRecordCallback'] = [ self::class, 'fetchCurrentRevisionRecord' ];
+	}
+
+	/**
+	 * Fetch the current revision of a page for the parser, unless the current
+	 * user is not allowed to read that page.
+	 *
+	 * @param \MediaWiki\Linker\LinkTarget|\MediaWiki\Page\PageIdentity $link The page to fetch
+	 * @param Parser|null $parser The parser doing the fetching, if any
+	 * @return \MediaWiki\Revision\RevisionRecord|false False if missing or not readable
+	 */
+	public static function fetchCurrentRevisionRecord( $link, $parser = null ) {
+		if ( $link instanceof Title ) {
+			$title = $link;
+		} elseif ( $link instanceof PageIdentity ) {
+			$title = Title::newFromPageIdentity( $link );
+		} else {
+			$title = Title::newFromLinkTarget( $link );
+		}
+
+		$user = RequestContext::getMain()->getUser();
+		if ( !static::hasPermission( $title, 'read', $user, true ) ) {
+			// Same as a missing page.
+			return false;
+		}
+
+		$callback = self::$_revisionRecordCallback ?? [ Parser::class, 'statelessFetchRevisionRecord' ];
+		return $callback( $link, $parser );
 	}
 
 	/**
@@ -864,7 +920,10 @@ class SemanticACL {
 		);
 
 		if ( $publicImagesCategory && $title->getNamespace() === NS_FILE ) {
-			$page = Article::newFromTitle( $title, RequestContext::getMain() );
+			/* Not Article::newFromTitle(): its ArticleFromTitle hook lets other
+			 * extensions (e.g. ApprovedRevs) substitute a plain Article, which
+			 * has neither getFile() nor getForeignCategories(). */
+			$page = MediaWikiServices::getInstance()->getWikiPageFactory()->newFromTitle( $title );
 			$file = $page->getFile();
 
 			if ( !$file->isLocal() ) {
