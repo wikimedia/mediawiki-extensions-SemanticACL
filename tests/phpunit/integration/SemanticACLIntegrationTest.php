@@ -13,9 +13,11 @@ use MediaWiki\Request\FauxRequest;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Title\Title;
 use MediaWikiIntegrationTestCase;
+use SMW\DIWikiPage;
 use SMW\MediaWiki\Deferred\CallableUpdate as SMWCallableUpdate;
 use SMW\PropertyRegistry;
 use SMW\Query\Language\NamespaceDescription;
+use SMW\Query\Language\ValueDescription;
 use SMW\Services\ServicesFactory as SMWServicesFactory;
 use SMW\StoreFactory;
 use SMWQuery;
@@ -1486,6 +1488,63 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		$this->assertFalse( $result, 'Anonymous user without key should be denied' );
 	}
 
+	/**
+	 * A template transcluded by a key-protected page can call the private
+	 * link function too. Whoever can edit that template must not be able to
+	 * add a key of their own and read the page with it: conflicting keys
+	 * grant nothing.
+	 */
+	public function testPrivateLinkKeyFromTranscludedTemplateDoesNotGrantAccess(): void {
+		$template = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__, NS_TEMPLATE );
+		$this->createPage( $template, '{{#SEMANTICACL_PRIVATE_LINK:attacker_key_123}}' );
+
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $title,
+			'[[Visible to::users]][[Visible to::key]] {{#SEMANTICACL_PRIVATE_LINK:my_secret_key_123}}' .
+			' Secret. {{' . $template->getText() . '}}'
+		);
+
+		foreach ( [ 'attacker_key_123', 'my_secret_key_123' ] as $key ) {
+			RequestContext::getMain()->setRequest( new FauxRequest( [ 'semanticacl-key' => $key ] ) );
+			RequestContext::getMain()->setUser( $this->getAnonUser() );
+			TestableSemanticACL::resetPermissionCache();
+
+			$result = true;
+			TestableSemanticACL::onGetUserPermissionsErrors(
+				$title, $this->getAnonUser(), 'read', $result
+			);
+
+			$this->assertFalse( $result, "Conflicting keys: '$key' must not grant access" );
+		}
+	}
+
+	/**
+	 * The key can be defined through a template the page passes it to, and
+	 * the same key can be repeated: neither is a conflict.
+	 */
+	public function testPrivateLinkKeyPassedThroughTemplateGrantsAccess(): void {
+		$key = 'my_secret_key_123';
+
+		$template = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__, NS_TEMPLATE );
+		$this->createPage( $template, '{{#SEMANTICACL_PRIVATE_LINK:{{{key}}}}}' );
+
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $title,
+			'[[Visible to::users]][[Visible to::key]] {{' . $template->getText() . '|key=' . $key . '}}' .
+			' {{#SEMANTICACL_PRIVATE_LINK:' . $key . '}}'
+		);
+
+		RequestContext::getMain()->setRequest( new FauxRequest( [ 'semanticacl-key' => $key ] ) );
+		RequestContext::getMain()->setUser( $this->getAnonUser() );
+
+		$result = true;
+		TestableSemanticACL::onGetUserPermissionsErrors(
+			$title, $this->getAnonUser(), 'read', $result
+		);
+
+		$this->assertTrue( $result, 'A single key, even repeated or set through a template, should grant access' );
+	}
+
 	// --- Parser revision lookup tests (Lua modules, parser functions) ---
 
 	/**
@@ -1640,6 +1699,47 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 				$resultTitles,
 				'Restricted page should be filtered from query results for anonymous user'
 			);
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+	}
+
+	/**
+	 * A subpage under a cascading parent carries no ACL value of its own. A
+	 * user allowed to read it gets it in query results, so the embedding
+	 * page must not be cached: that rendering would be served to viewers
+	 * who cannot read the subpage.
+	 */
+	public function testSmwQueryDisablesCachingForCascadeRestrictedResult(): void {
+		$parent = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage(
+			$parent,
+			'[[Visible to::users]] [[Cascade permissions to subpages::true]] Parent.'
+		);
+		$subpage = Title::newFromText( $parent->getText() . '/Sub' );
+		$this->createPage( $subpage, 'No ACL of its own.' );
+
+		$user = $this->getTestUser()->getUser();
+		RequestContext::getMain()->setUser( $user );
+		$this->enableBaseClassAcl();
+
+		try {
+			// disableCaching() acts on the main parser, as during a page view.
+			$parser = $this->getServiceContainer()->getParser();
+			$parser->startExternalParse(
+				Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Host' ),
+				ParserOptions::newFromUser( $user ),
+				Parser::OT_HTML
+			);
+
+			$query = new SMWQuery( new ValueDescription( DIWikiPage::newFromTitle( $subpage ) ) );
+			$query->setLimit( 10 );
+			$queryResult = StoreFactory::getStore()->getQueryResult( $query );
+
+			$this->assertCount( 1, $queryResult->getResults(),
+				'Registered user should see the cascade-restricted subpage' );
+			$this->assertSame( 0, $parser->getOutput()->getCacheExpiry(),
+				'A rendering listing a cascade-restricted subpage must not be cached' );
 		} finally {
 			$this->disableBaseClassAcl();
 		}
