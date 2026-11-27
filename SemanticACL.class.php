@@ -28,6 +28,7 @@ use MediaWiki\Parser\Parser;
 use MediaWiki\Revision\MutableRevisionRecord;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Title\Title;
+use SMW\DataItems\Blob;
 use SMW\DIProperty;
 use SMW\DIWikiPage;
 use SMW\Query\QueryResult;
@@ -423,8 +424,8 @@ class SemanticACL {
 			) {
 				$talkSubject = DIWikiPage::newFromTitle( $title );
 				$talkStore = StoreFactory::getStore()->getSemanticData( $talkSubject );
-				$hasVisible = (bool)$talkStore->getPropertyValues( new DIProperty( '___VISIBLE' ) );
-				$hasEditable = (bool)$talkStore->getPropertyValues( new DIProperty( '___EDITABLE' ) );
+				$hasVisible = (bool)static::getAclValues( $talkStore, '___VISIBLE' );
+				$hasEditable = (bool)static::getAclValues( $talkStore, '___EDITABLE' );
 				$isTalkPageWithOwnAcl = $hasVisible || $hasEditable;
 			}
 
@@ -484,14 +485,14 @@ class SemanticACL {
 					DIWikiPage::newFromTitle( $title )
 				);
 
-				$aclValues = $semanticData->getPropertyValues( new DIProperty( $prefix ) );
+				$aclValues = static::getAclValues( $semanticData, $prefix );
 
 				if ( !$aclValues && $prefix === '___EDITABLE' ) {
 					/* A page with no explicit edit restriction falls back to
 					 * its visibility restrictions (a page that is not visible
 					 * is not editable either), so those values decide whether
 					 * the edit verdict can vary by user. */
-					$aclValues = $semanticData->getPropertyValues( new DIProperty( '___VISIBLE' ) );
+					$aclValues = static::getAclValues( $semanticData, '___VISIBLE' );
 				}
 
 				if ( static::aclValuesVaryByUser( $aclValues ) ) {
@@ -542,8 +543,7 @@ class SemanticACL {
 		// Fetch semantic data only after the cheap checks above.
 		$subject = DIWikiPage::newFromTitle( $title );
 		$store = StoreFactory::getStore()->getSemanticData( $subject );
-		$property = new DIProperty( $prefix );
-		$aclTypes = $store->getPropertyValues( $property );
+		$aclTypes = static::getAclValues( $store, $prefix );
 
 		$hasPermission = true;
 
@@ -553,9 +553,14 @@ class SemanticACL {
 		 * so any single denial denies access. The private link 'key' is a
 		 * separate override mechanism rather than an audience: a matching key
 		 * grants read access regardless of the audience verdict.
+		 *
+		 * Anything else fails closed. A value that is not recognized (a typo
+		 * such as 'user') denies access, and so does 'key' when it comes with
+		 * no audience at all: the key is then the only way in.
 		 */
 		$audienceChecked = false;
 		$audienceGranted = true;
+		$keyDeclared = false;
 		$keyGrantsAccess = false;
 
 		// For each ACL specifier.
@@ -608,6 +613,8 @@ class SemanticACL {
 					break;
 
 				case 'key':
+					$keyDeclared = true;
+
 					/* The key is parsed out of the page's content because it cannot be set as semantic
 					 * property. Doing so would expose it to searches and queries.
 					 */
@@ -701,6 +708,12 @@ class SemanticACL {
 
 				case 'public':
 					$audienceChecked = true;
+					break;
+
+				default:
+					// Not a known specifier: the intent was to restrict, deny.
+					$audienceChecked = true;
+					$audienceGranted = false;
 			}
 		}
 
@@ -709,6 +722,9 @@ class SemanticACL {
 			$hasPermission = true;
 		} elseif ( $audienceChecked ) {
 			$hasPermission = $audienceGranted;
+		} elseif ( $keyDeclared ) {
+			// No audience and no matching key.
+			$hasPermission = false;
 		}
 
 		// Talk pages with their own ACL fall back to the subject page for
@@ -726,8 +742,7 @@ class SemanticACL {
 		// visibility restrictions — a page that is not visible should not
 		// be editable either.
 		if ( !$aclTypes && $prefix === '___EDITABLE' ) {
-			$visibleProperty = new DIProperty( '___VISIBLE' );
-			$visibleTypes = $store->getPropertyValues( $visibleProperty );
+			$visibleTypes = static::getAclValues( $store, '___VISIBLE' );
 
 			if ( $visibleTypes ) {
 				// Re-check using the read permission: if the user cannot
@@ -786,6 +801,37 @@ class SemanticACL {
 		self::$_permissionCache[$cacheKey] = $hasPermission;
 
 		return $hasPermission;
+	}
+
+	/**
+	 * Get the ACL specifiers ('whitelist', 'users', 'public', 'key') a page
+	 * sets for a type of permission.
+	 *
+	 * A page that names whitelisted groups or users without the 'whitelist'
+	 * specifier itself (e.g. [[Visible to group::sysop]] alone) clearly means
+	 * to restrict access, so the specifier is implied rather than leaving
+	 * the page open to everyone.
+	 *
+	 * @param \SMW\SemanticData $semanticData The semantic data of the page
+	 * @param string $prefix Either ___VISIBLE or ___EDITABLE
+	 * @return \SMWDataItem[]
+	 */
+	protected static function getAclValues( $semanticData, string $prefix ): array {
+		$values = $semanticData->getPropertyValues( new DIProperty( $prefix ) );
+
+		foreach ( $values as $value ) {
+			if ( strtolower( $value->getString() ) === 'whitelist' ) {
+				return $values;
+			}
+		}
+
+		if ( $semanticData->getPropertyValues( new DIProperty( "{$prefix}_WL_GROUP" ) ) ||
+			$semanticData->getPropertyValues( new DIProperty( "{$prefix}_WL_USER" ) )
+		) {
+			$values[] = new Blob( 'whitelist' );
+		}
+
+		return $values;
 	}
 
 	/**

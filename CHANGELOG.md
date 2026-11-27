@@ -4,6 +4,16 @@ All notable changes to the SemanticACL extension are documented in this file.
 
 ## Unreleased
 
+* **Behaviour change:** incomplete or mistyped restrictions now deny
+  access instead of leaving the page open to everyone:
+  * `[[Visible to::key]]` with no other `Visible to` value made the page
+    public; the private link is now the only way in
+  * an unrecognized value (e.g. `[[Visible to::user]]` instead of
+    `users`) was ignored; it now denies access to everyone but
+    `sacl-exempt` users
+  * `Visible to group`/`Visible to user` (and their `Editable by`
+    counterparts) set without the `whitelist` value were ignored; the
+    whitelist is now implied
 * Fix a private-link key added by a transcluded template or module
   granting access to the page: the last `{{#SEMANTICACL_PRIVATE_LINK:}}`
   call won, so whoever could edit a template used by a key-protected
