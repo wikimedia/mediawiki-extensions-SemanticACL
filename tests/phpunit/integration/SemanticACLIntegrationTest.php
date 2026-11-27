@@ -1545,6 +1545,98 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		$this->assertTrue( $result, 'A single key, even repeated or set through a template, should grant access' );
 	}
 
+	// --- Fail-closed tests (incomplete or mistyped annotations) ---
+
+	/**
+	 * 'key' with no audience means the key is the only way in: without it,
+	 * the page must not be public.
+	 */
+	public function testKeyOnlyPageDeniedWithoutKey(): void {
+		$key = 'my_secret_key_123';
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $title, '[[Visible to::key]] {{#SEMANTICACL_PRIVATE_LINK:' . $key . '}}' );
+
+		RequestContext::getMain()->setRequest( new FauxRequest() );
+		$this->assertFalse(
+			TestableSemanticACL::checkPermission( $title, 'read', $this->getAnonUser(), false ),
+			'Anonymous user without key should be denied'
+		);
+		$this->assertFalse(
+			TestableSemanticACL::checkPermission( $title, 'read', $this->getTestUser()->getUser(), false ),
+			'Registered user without key should be denied'
+		);
+
+		TestableSemanticACL::resetPermissionCache();
+		RequestContext::getMain()->setRequest( new FauxRequest( [ 'semanticacl-key' => $key ] ) );
+		$this->assertTrue(
+			TestableSemanticACL::checkPermission( $title, 'read', $this->getAnonUser(), false ),
+			'Anonymous user with the key should be allowed'
+		);
+	}
+
+	/**
+	 * A value that is not a known specifier (here a typo of 'users') must
+	 * deny access instead of leaving the page public.
+	 */
+	public function testUnknownAclValueDeniesAccess(): void {
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $title, '[[Visible to::user]] Mistyped restriction.' );
+
+		$this->assertFalse(
+			TestableSemanticACL::checkPermission( $title, 'read', $this->getAnonUser(), false )
+		);
+		$this->assertFalse(
+			TestableSemanticACL::checkPermission( $title, 'read', $this->getTestUser()->getUser(), false )
+		);
+		$this->assertFalse(
+			TestableSemanticACL::checkPermission( $title, 'edit', $this->getTestUser()->getUser(), false )
+		);
+	}
+
+	/**
+	 * Naming a whitelisted group without the 'whitelist' specifier implies
+	 * it: only the group gets in.
+	 */
+	public function testWhitelistGroupWithoutSpecifierImpliesWhitelist(): void {
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $title, '[[Visible to group::editors]] Editors only.' );
+
+		$member = $this->getTestUser( [ 'editors' ] )->getUser();
+
+		$this->assertFalse(
+			TestableSemanticACL::checkPermission( $title, 'read', $this->getAnonUser(), false )
+		);
+		$this->assertFalse(
+			TestableSemanticACL::checkPermission( $title, 'read', $this->getTestUser()->getUser(), false )
+		);
+		$this->assertTrue(
+			TestableSemanticACL::checkPermission( $title, 'read', $member, false )
+		);
+	}
+
+	/**
+	 * Same for an edit whitelist naming a user without the specifier.
+	 */
+	public function testWhitelistUserWithoutSpecifierImpliesWhitelist(): void {
+		$allowed = $this->getMutableTestUser()->getUser();
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage(
+			$title,
+			'[[Editable by user::' . $allowed->getUserPage()->getPrefixedDBkey() . ']] Editable by one user.'
+		);
+
+		$this->assertFalse(
+			TestableSemanticACL::checkPermission( $title, 'edit', $this->getTestUser()->getUser(), false )
+		);
+		$this->assertTrue(
+			TestableSemanticACL::checkPermission( $title, 'edit', $allowed, false )
+		);
+		$this->assertTrue(
+			TestableSemanticACL::checkPermission( $title, 'read', $this->getAnonUser(), false ),
+			'An edit whitelist does not restrict reading'
+		);
+	}
+
 	// --- Parser revision lookup tests (Lua modules, parser functions) ---
 
 	/**
