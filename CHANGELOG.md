@@ -14,6 +14,20 @@ All notable changes to the SemanticACL extension are documented in this file.
   * `Visible to group`/`Visible to user` (and their `Editable by`
     counterparts) set without the `whitelist` value were ignored; the
     whitelist is now implied
+* Fix restricted pages leaking through the API to users who cannot read
+  them:
+  * `action=query` listed them (`list=allpages`, generators, `pageids`,
+    redirects, links of other pages…) and returned their page properties
+    (including the description Description2 copies from the first
+    paragraph of the page), categories, links, templates and page info,
+    as those modules do not check the read permission. Entries about
+    such pages are now removed from the results. A title explicitly
+    asked for with `titles` is kept, reduced to its page id, namespace
+    and title, with a warning
+  * `action=opensearch` completed their titles in search suggestions
+  * `action=smwbrowse` returned their semantic data (`browse=subject`,
+    now refused) and listed them (`browse=page` and `browse=psubject`,
+    now filtered)
 * Fix a private-link key added by a transcluded template or module
   granting access to the page: the last `{{#SEMANTICACL_PRIVATE_LINK:}}`
   call won, so whoever could edit a template used by a key-protected
