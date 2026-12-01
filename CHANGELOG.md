@@ -2,7 +2,7 @@
 
 All notable changes to the SemanticACL extension are documented in this file.
 
-## Unreleased
+## 0.6.0 (2026-12-01)
 
 * **Behaviour change:** incomplete or mistyped restrictions now deny
   access instead of leaving the page open to everyone:
