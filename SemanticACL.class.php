@@ -18,6 +18,8 @@ namespace MediaWiki\Extension\SemanticACL;
 
 use Article;
 use LogicException;
+use MediaWiki\Api\ApiQuery;
+use MediaWiki\Api\ApiResult;
 use MediaWiki\Content\TextContent;
 use MediaWiki\Content\WikitextContent;
 use MediaWiki\Context\RequestContext;
@@ -337,6 +339,243 @@ class SemanticACL {
 			$result = false;
 			return false;
 		}
+		return true;
+	}
+
+	/**
+	 * Remove the pages the current user cannot read from the results of the
+	 * API modules returning data about pages other than their content.
+	 *
+	 * Core only checks the read permission in the modules returning page
+	 * content (prop=revisions, action=parse…). The other modules read their
+	 * tables directly: lists and generators enumerated restricted pages,
+	 * and the prop modules returned their page properties (including the
+	 * description stored by Description2), categories, links, templates…
+	 *
+	 * @param \MediaWiki\Api\ApiBase $module
+	 */
+	public static function onAPIAfterExecute( $module ) {
+		if ( $module instanceof ApiQuery ) {
+			static::filterApiQueryResult( $module );
+		} elseif ( $module->getModuleName() === 'smwbrowse' ) {
+			static::filterSmwBrowseResult( $module );
+		}
+	}
+
+	/**
+	 * Remove unreadable pages from the result of action=query.
+	 *
+	 * Wherever they appear (page set, lists, links of another page,
+	 * redirects…), entries about a page the user cannot read are dropped,
+	 * as if the page was not there. A title explicitly asked for with the
+	 * titles parameter is kept, stripped of everything but what was given by
+	 * the requester, with a warning: the page itself answers with a
+	 * permission error anyway, and a silent removal would only confuse.
+	 *
+	 * @param ApiQuery $module
+	 */
+	protected static function filterApiQueryResult( ApiQuery $module ) {
+		$result = $module->getResult();
+		$query = $result->getResultData( [ 'query' ] );
+		if ( !is_array( $query ) ) {
+			return;
+		}
+
+		$user = $module->getUser();
+		$decisions = [];
+		$readable = static function ( ?Title $title ) use ( $user, &$decisions ) {
+			if ( !$title || $title->isExternal() || $title->getNamespace() < 0 ) {
+				return true;
+			}
+			$key = $title->getPrefixedDBkey();
+			$decisions[$key] ??= static::hasPermission( $title, 'read', $user, false );
+			return $decisions[$key];
+		};
+
+		$requested = [];
+		foreach ( explode( '|', $module->getRequest()->getVal( 'titles', '' ) ) as $text ) {
+			$title = Title::newFromText( $text );
+			if ( $title ) {
+				$requested[$title->getPrefixedDBkey()] = true;
+			}
+		}
+
+		$denied = [];
+		$filter = static function ( array $node, bool $isPageSet ) use ( &$filter, &$denied, $readable, $requested ) {
+			$wasList = array_is_list( array_filter( $node, static fn ( $key ) => !ApiResult::isMetadataKey( $key ), ARRAY_FILTER_USE_KEY ) );
+			$removed = false;
+
+			foreach ( $node as $key => $value ) {
+				if ( !is_array( $value ) || ApiResult::isMetadataKey( $key ) ) {
+					continue;
+				}
+
+				// Find the pages this entry is about.
+				$titles = [];
+				if ( isset( $value['title'] ) && is_string( $value['title'] ) ) {
+					$titles[] = Title::newFromText( $value['title'] );
+				} elseif ( isset( $value['pageid'] ) && is_int( $value['pageid'] ) && $value['pageid'] > 0 ) {
+					$titles[] = Title::newFromID( $value['pageid'] );
+				} elseif ( isset( $value['from'] ) && isset( $value['to'] ) && is_string( $value['from'] ) && is_string( $value['to'] ) ) {
+					// Redirects and title normalizations.
+					$titles[] = Title::newFromText( $value['from'] );
+					$titles[] = Title::newFromText( $value['to'] );
+				}
+
+				$unreadable = null;
+				foreach ( $titles as $title ) {
+					if ( !$readable( $title ) ) {
+						$unreadable = $title;
+						break;
+					}
+				}
+
+				if ( !$unreadable ) {
+					$node[$key] = $filter( $value, $key === 'pages' );
+				} elseif ( $isPageSet && isset( $requested[$unreadable->getPrefixedDBkey()] ) ) {
+					$node[$key] = array_filter(
+						$value,
+						static fn ( $name ) => in_array( $name, [ 'pageid', 'ns', 'title' ], true ) || ApiResult::isMetadataKey( $name ),
+						ARRAY_FILTER_USE_KEY
+					);
+					$denied[$unreadable->getPrefixedDBkey()] = $unreadable;
+				} else {
+					unset( $node[$key] );
+					$removed = true;
+					$denied[$unreadable->getPrefixedDBkey()] ??= null;
+				}
+			}
+
+			if ( $removed && $wasList ) {
+				// Reindex, or the list would be output as an object.
+				$metadata = array_filter( $node, [ ApiResult::class, 'isMetadataKey' ], ARRAY_FILTER_USE_KEY );
+				$node = array_merge( array_values( array_diff_key( $node, $metadata ) ), $metadata );
+			}
+
+			return $node;
+		};
+
+		$filtered = $filter( $query, false );
+		if ( !$denied ) {
+			return;
+		}
+
+		$result->removeValue( null, 'query' );
+		$result->addValue( null, 'query', $filtered, ApiResult::NO_SIZE_CHECK );
+
+		foreach ( array_filter( $denied ) as $title ) {
+			$module->addWarning( [ 'apierror-cannotviewtitle', wfEscapeWikiText( $title->getPrefixedText() ) ] );
+		}
+		// What is left out depends on who is asking.
+		$module->getMain()->setCacheMode( 'private' );
+	}
+
+	/**
+	 * Remove unreadable pages from the lists of pages returned by
+	 * action=smwbrowse (browse=page and browse=psubject).
+	 *
+	 * @param \MediaWiki\Api\ApiBase $module
+	 */
+	protected static function filterSmwBrowseResult( $module ) {
+		$request = $module->getRequest();
+		$browse = $request->getVal( 'browse' );
+		$result = $module->getResult();
+		$list = $result->getResultData( [ 'query' ] );
+		if ( !in_array( $browse, [ 'page', 'psubject' ], true ) || !is_array( $list ) ) {
+			return;
+		}
+
+		$user = $module->getUser();
+		$params = json_decode( $request->getVal( 'params', '' ), true );
+		// psubject returns titles without their namespace on demand.
+		$prefixed = !is_array( $params ) || !isset( $params['title-prefix'] ) || (bool)$params['title-prefix'];
+		$namespaces = array_keys( array_filter( $GLOBALS['smwgNamespacesWithSemanticLinks'] ?? [] ) );
+
+		$removed = false;
+		foreach ( $list as $key => $value ) {
+			if ( ApiResult::isMetadataKey( $key ) ) {
+				continue;
+			}
+
+			$titles = [];
+			if ( $browse === 'page' ) {
+				// Entries are keyed by "DBkey#namespace".
+				$parts = explode( '#', (string)$key );
+				$namespace = array_pop( $parts );
+				$titles[] = Title::makeTitleSafe( (int)$namespace, implode( '#', $parts ) );
+			} elseif ( is_string( $value ) && $prefixed ) {
+				$titles[] = Title::newFromText( $value );
+			} elseif ( is_string( $value ) ) {
+				foreach ( $namespaces as $namespace ) {
+					$titles[] = Title::makeTitleSafe( $namespace, $value );
+				}
+			}
+
+			foreach ( $titles as $title ) {
+				if ( $title && !static::hasPermission( $title, 'read', $user, false ) ) {
+					unset( $list[$key] );
+					$removed = true;
+					break;
+				}
+			}
+		}
+
+		if ( !$removed ) {
+			return;
+		}
+
+		if ( $browse === 'psubject' ) {
+			$metadata = array_filter( $list, [ ApiResult::class, 'isMetadataKey' ], ARRAY_FILTER_USE_KEY );
+			$list = array_merge( array_values( array_diff_key( $list, $metadata ) ), $metadata );
+		}
+		$result->removeValue( null, 'query' );
+		$result->addValue( null, 'query', $list, ApiResult::NO_SIZE_CHECK );
+		$module->getMain()->setCacheMode( 'private' );
+	}
+
+	/**
+	 * Remove the pages the current user cannot read from the search
+	 * suggestions of action=opensearch.
+	 *
+	 * @param array[] &$results Suggestions, each with a Title under 'title'.
+	 */
+	public static function onApiOpenSearchSuggest( &$results ) {
+		$user = RequestContext::getMain()->getUser();
+		foreach ( $results as $key => $suggestion ) {
+			$title = $suggestion['title'] ?? null;
+			if ( $title instanceof Title && !static::hasPermission( $title, 'read', $user, false ) ) {
+				unset( $results[$key] );
+			}
+		}
+	}
+
+	/**
+	 * Refuse to browse the semantic data of a page the current user cannot
+	 * read through the API (action=smwbrowse&browse=subject).
+	 *
+	 * @param \MediaWiki\Api\ApiBase $module
+	 * @param \MediaWiki\User\User $user
+	 * @param string|array &$message Error to return when aborting.
+	 * @return bool False to abort the execution of the module.
+	 */
+	public static function onApiCheckCanExecute( $module, $user, &$message ) {
+		$request = $module->getRequest();
+		if ( $module->getModuleName() !== 'smwbrowse' || $request->getVal( 'browse' ) !== 'subject' ) {
+			return true;
+		}
+
+		$params = json_decode( $request->getVal( 'params', '' ), true );
+		if ( !is_array( $params ) || !isset( $params['subject'] ) || !is_scalar( $params['subject'] ) ) {
+			return true; // The module will report the invalid parameters itself.
+		}
+
+		$namespace = isset( $params['ns'] ) && is_numeric( $params['ns'] ) ? (int)$params['ns'] : NS_MAIN;
+		$title = Title::makeTitleSafe( $namespace, (string)$params['subject'] );
+		if ( $title && !static::hasPermission( $title, 'read', $user, false ) ) {
+			$message = [ 'apierror-cannotviewtitle', wfEscapeWikiText( $title->getPrefixedText() ) ];
+			return false;
+		}
+
 		return true;
 	}
 

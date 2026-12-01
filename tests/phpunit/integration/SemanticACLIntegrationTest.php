@@ -2,7 +2,9 @@
 
 namespace MediaWiki\Extension\SemanticACL\Tests\Integration;
 
+use MediaWiki\Api\ApiMain;
 use MediaWiki\Content\WikitextContent;
+use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\Extension\SemanticACL\SemanticACL;
@@ -2009,6 +2011,271 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 
 		$this->assertFalse( $hookResult );
 		$this->assertFalse( $result, 'Raw action should be denied for anonymous on users-only page' );
+	}
+
+	// --- API tests ---
+
+	/**
+	 * Run an API request as the given user, with the ACLs enforced on the
+	 * base class (the hooks of extension.json target it).
+	 *
+	 * @param array $params
+	 * @param \MediaWiki\User\User $user
+	 * @return array The result data.
+	 */
+	private function runApiRequest( array $params, $user ): array {
+		RequestContext::getMain()->setUser( $user );
+		$context = new DerivativeContext( RequestContext::getMain() );
+		$context->setRequest( new FauxRequest( $params ) );
+		$context->setUser( $user );
+
+		// The wiki's own settings may restrict the API for anonymous users,
+		// which would mask what is being tested here.
+		$this->clearHook( 'ApiCheckCanExecute' );
+
+		$this->enableBaseClassAcl();
+		try {
+			$main = new ApiMain( $context );
+			$main->execute();
+			return $main->getResult()->getResultData( null, [ 'Strip' => 'all' ] );
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+	}
+
+	/**
+	 * Store a description for a page the way Description2 does: the first
+	 * paragraph of the page, copied to the page_props table on save.
+	 */
+	private function setPageDescription( Title $title, string $description ): void {
+		// Replace: Description2 may be installed and have stored its own.
+		$this->getDb()->newReplaceQueryBuilder()
+			->replaceInto( 'page_props' )
+			->uniqueIndexFields( [ 'pp_page', 'pp_propname' ] )
+			->row( [
+				'pp_page' => $title->getArticleID(),
+				'pp_propname' => 'description',
+				'pp_value' => $description,
+			] )
+			->caller( __METHOD__ )
+			->execute();
+	}
+
+	/**
+	 * The prop modules of action=query read their tables without checking
+	 * the read permission: the page properties (where Description2 stores
+	 * the first paragraph of the page), categories, links… of a restricted
+	 * page must not be returned to a user who cannot read it, while the
+	 * other pages of the same request are left untouched.
+	 */
+	public function testApiQueryPropsStrippedForAnonymous(): void {
+		$publicTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Public' );
+		$restrictedTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Restricted' );
+
+		$this->createPage( $publicTitle, '[[Visible to::public]] Public content.' );
+		$this->createPage( $restrictedTitle, '[[Visible to::users]] Members only.' );
+		$this->setPageDescription( $publicTitle, 'Public first paragraph' );
+		$this->setPageDescription( $restrictedTitle, 'Secret first paragraph' );
+
+		$data = $this->runApiRequest( [
+			'action' => 'query',
+			'prop' => 'pageprops|info',
+			'titles' => $publicTitle->getPrefixedText() . '|' . $restrictedTitle->getPrefixedText(),
+		], $this->getAnonUser() );
+
+		$public = $data['query']['pages'][$publicTitle->getArticleID()];
+		$this->assertSame( 'Public first paragraph', $public['pageprops']['description'] ?? null,
+			'The properties of a readable page should be returned' );
+		$this->assertArrayHasKey( 'lastrevid', $public );
+
+		$restricted = $data['query']['pages'][$restrictedTitle->getArticleID()];
+		ksort( $restricted );
+		$this->assertSame(
+			[ 'ns', 'pageid', 'title' ],
+			array_keys( $restricted ),
+			'Only the page id, namespace and title of a restricted page should be returned'
+		);
+		$this->assertStringNotContainsString( 'Secret first paragraph', json_encode( $data ) );
+		$this->assertArrayHasKey( 'warnings', $data, 'The requester should be warned that data was left out' );
+	}
+
+	/**
+	 * A user allowed to read the page still gets its properties from the API.
+	 */
+	public function testApiQueryPropsReturnedForRegisteredUser(): void {
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $title, '[[Visible to::users]] Members only.' );
+		$this->setPageDescription( $title, 'Secret first paragraph' );
+
+		$data = $this->runApiRequest( [
+			'action' => 'query',
+			'prop' => 'pageprops|info',
+			'titles' => $title->getPrefixedText(),
+		], $this->getTestUser()->getUser() );
+
+		$page = $data['query']['pages'][$title->getArticleID()];
+		$this->assertSame( 'Secret first paragraph', $page['pageprops']['description'] ?? null );
+		$this->assertArrayHasKey( 'lastrevid', $page );
+		$this->assertArrayNotHasKey( 'warnings', $data );
+	}
+
+	/**
+	 * Create a public and a restricted page sharing a title prefix.
+	 *
+	 * @return Title[] The public page and the restricted page.
+	 */
+	private function createPublicAndRestrictedPages( string $prefix ): array {
+		$publicTitle = Title::newFromText( 'SemanticACLTest_' . $prefix . '_Public' );
+		$restrictedTitle = Title::newFromText( 'SemanticACLTest_' . $prefix . '_Restricted' );
+		$this->createPage( $publicTitle, '[[Visible to::public]] Public content.' );
+		$this->createPage( $restrictedTitle, '[[Visible to::users]] Members only.' );
+
+		return [ $publicTitle, $restrictedTitle ];
+	}
+
+	/**
+	 * Lists must not enumerate the pages the user cannot read, and must
+	 * still be output as lists once entries were removed.
+	 */
+	public function testApiQueryListOmitsRestrictedPageForAnonymous(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+
+		$data = $this->runApiRequest( [
+			'action' => 'query',
+			'list' => 'allpages',
+			'apprefix' => 'SemanticACLTest',
+		], $this->getAnonUser() );
+
+		$this->assertSame(
+			[ $publicTitle->getPrefixedText() ],
+			array_column( $data['query']['allpages'], 'title' )
+		);
+		$this->assertTrue( array_is_list( $data['query']['allpages'] ) );
+		$this->assertArrayNotHasKey( 'warnings', $data, 'Nothing should hint at the removed page' );
+	}
+
+	/**
+	 * A user allowed to read the page still sees it in lists.
+	 */
+	public function testApiQueryListIncludesRestrictedPageForRegisteredUser(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+
+		$data = $this->runApiRequest( [
+			'action' => 'query',
+			'list' => 'allpages',
+			'apprefix' => 'SemanticACLTest',
+		], $this->getTestUser()->getUser() );
+
+		$this->assertContains( $restrictedTitle->getPrefixedText(), array_column( $data['query']['allpages'], 'title' ) );
+	}
+
+	/**
+	 * Page ids, generators and redirects must not reveal the title of a
+	 * page the user cannot read.
+	 */
+	public function testApiQueryDoesNotRevealRestrictedTitleForAnonymous(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		// Tagging the new redirect fails on the test tables (MariaDB error 1020
+		// on change_tag_def), and tags are irrelevant here.
+		$this->overrideConfigValue( 'SoftwareTags', [] );
+		$redirectTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Redirect' );
+		$this->createPage( $redirectTitle, '#REDIRECT [[' . $restrictedTitle->getPrefixedText() . ']]' );
+
+		$requests = [
+			'page ids' => [ 'pageids' => $publicTitle->getArticleID() . '|' . $restrictedTitle->getArticleID() ],
+			'generator' => [ 'generator' => 'allpages', 'gapprefix' => 'SemanticACLTest', 'prop' => 'info' ],
+			'redirect' => [
+				'titles' => $publicTitle->getPrefixedText() . '|' . $redirectTitle->getPrefixedText(),
+				'redirects' => 1,
+			],
+		];
+
+		foreach ( $requests as $name => $params ) {
+			$data = $this->runApiRequest( [ 'action' => 'query' ] + $params, $this->getAnonUser() );
+			$json = json_encode( $data );
+
+			$this->assertStringContainsString( $publicTitle->getPrefixedText(), $json, $name );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $json, $name );
+		}
+	}
+
+	/**
+	 * The search suggestions must not complete the title of a page the user
+	 * cannot read.
+	 */
+	public function testOpenSearchOmitsRestrictedPageForAnonymous(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+
+		$results = [
+			[ 'title' => $publicTitle ],
+			[ 'title' => $restrictedTitle ],
+		];
+		RequestContext::getMain()->setUser( $this->getAnonUser() );
+		TestableSemanticACL::onApiOpenSearchSuggest( $results );
+
+		$this->assertSame( [ $publicTitle ], array_column( $results, 'title' ) );
+	}
+
+	/**
+	 * The page lookup of action=smwbrowse must not list the pages the user
+	 * cannot read.
+	 */
+	public function testSmwBrowsePageOmitsRestrictedPageForAnonymous(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+
+		$data = $this->runApiRequest( [
+			'action' => 'smwbrowse',
+			'browse' => 'page',
+			'params' => json_encode( [ 'search' => 'SemanticACLTest', 'limit' => 10 ] ),
+		], $this->getAnonUser() );
+		$json = json_encode( $data );
+
+		$this->assertStringContainsString( $publicTitle->getDBkey(), $json );
+		$this->assertStringNotContainsString( $restrictedTitle->getDBkey(), $json );
+	}
+
+	/**
+	 * action=smwbrowse&browse=subject returns the semantic data of a page
+	 * (the API counterpart of Special:Browse) and must be refused for a page
+	 * the user cannot read.
+	 */
+	public function testSmwBrowseSubjectDeniedToAnonymous(): void {
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $title, '[[Visible to::users]] Members only.' );
+
+		$this->assertFalse( $this->checkSmwBrowseSubject( $title, $message ) );
+		$this->assertSame( 'apierror-cannotviewtitle', $message[0] ?? null );
+	}
+
+	/**
+	 * Call the ApiCheckCanExecute handler for a browse=subject request made
+	 * by an anonymous user.
+	 *
+	 * @param Title $title The subject.
+	 * @param string|array|null &$message
+	 * @return bool
+	 */
+	private function checkSmwBrowseSubject( Title $title, &$message = null ): bool {
+		$message = 'hookaborted';
+		$context = new DerivativeContext( RequestContext::getMain() );
+		$context->setRequest( new FauxRequest( [
+			'action' => 'smwbrowse',
+			'browse' => 'subject',
+			'params' => json_encode( [ 'subject' => $title->getDBkey(), 'ns' => $title->getNamespace() ] ),
+		] ) );
+		$module = ( new ApiMain( $context ) )->getModuleManager()->getModule( 'smwbrowse', 'action' );
+
+		return TestableSemanticACL::onApiCheckCanExecute( $module, $this->getAnonUser(), $message );
+	}
+
+	/**
+	 * Browsing the semantic data of a public page stays allowed.
+	 */
+	public function testSmwBrowseSubjectAllowedOnPublicPage(): void {
+		$title = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$this->createPage( $title, '[[Visible to::public]] Public content.' );
+
+		$this->assertTrue( $this->checkSmwBrowseSubject( $title ) );
 	}
 
 	// --- Multiple whitelisted groups test ---
