@@ -46,6 +46,9 @@
 		}
 	},
 	"Hooks": {
+		"APIAfterExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onAPIAfterExecute",
+		"ApiOpenSearchSuggest": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiOpenSearchSuggest",
+		"ApiCheckCanExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiCheckCanExecute",
 		"SMW::Property::initProperties": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSMWPropertyinitProperties",
 		"SMW::Store::AfterQueryResultLookupComplete": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSMWStoreAfterQueryResultLookupComplete",
 		"BadImage": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onBadImage",
