@@ -48,6 +48,9 @@
 	"Hooks": {
 		"APIAfterExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onAPIAfterExecute",
 		"ApiOpenSearchSuggest": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiOpenSearchSuggest",
+		"ContributionsLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onContributionsLineEnding",
+		"DeletedContributionsLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onDeletedContributionsLineEnding",
+		"ApiFeedContributions::feedItem": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiFeedContributions__feedItem",
 		"ApiCheckCanExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiCheckCanExecute",
 		"SMW::Property::initProperties": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSMWPropertyinitProperties",
 		"SMW::Store::AfterQueryResultLookupComplete": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSMWStoreAfterQueryResultLookupComplete",

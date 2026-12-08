@@ -8,11 +8,13 @@ use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\Extension\SemanticACL\SemanticACL;
+use MediaWiki\Output\OutputPage;
 use MediaWiki\Page\Article;
 use MediaWiki\Parser\Parser;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Request\FauxRequest;
 use MediaWiki\Revision\SlotRecord;
+use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
 use MediaWikiIntegrationTestCase;
 use SMW\DIWikiPage;
@@ -132,9 +134,14 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 	 *      page save from the static pending list into MediaWiki's DeferredUpdates queue.
 	 *   2. DeferredUpdates::doUpdates() — processes the full deferred chain including
 	 *      LinksUpdate → LinksUpdateComplete → DataUpdater → SQLStoreUpdater.
+	 *
+	 * @param Title $title
+	 * @param string $wikitext
+	 * @param string $summary The summary of the edit.
+	 * @param \MediaWiki\Permissions\Authority|null $performer The editor, a test user by default.
 	 */
-	private function createPage( Title $title, string $wikitext ): void {
-		$status = $this->editPage( $title, $wikitext );
+	private function createPage( Title $title, string $wikitext, string $summary = '', $performer = null ): void {
+		$status = $this->editPage( $title, $wikitext, $summary, NS_MAIN, $performer );
 		if ( !$status->isOK() ) {
 			$this->fail( 'Could not create test page: ' . $status->getMessage()->text() );
 		}
@@ -2196,6 +2203,190 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 
 			$this->assertStringContainsString( $publicTitle->getPrefixedText(), $json, $name );
 			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $json, $name );
+		}
+	}
+
+	/**
+	 * Have a new user edit a public and a restricted page, each with a
+	 * summary of its own.
+	 *
+	 * @return array The editor, the public page and the restricted page.
+	 */
+	private function createContributions( string $prefix ): array {
+		$editor = $this->getMutableTestUser()->getUser();
+		$publicTitle = Title::newFromText( 'SemanticACLTest_' . $prefix . '_Public' );
+		$restrictedTitle = Title::newFromText( 'SemanticACLTest_' . $prefix . '_Restricted' );
+		$this->createPage( $publicTitle, '[[Visible to::public]] Public content.', 'Public summary', $editor );
+		$this->createPage( $restrictedTitle, '[[Visible to::users]] Members only.', 'Secret summary', $editor );
+
+		return [ $editor, $publicTitle, $restrictedTitle ];
+	}
+
+	/**
+	 * Render Special:Contributions of a user for a viewer.
+	 *
+	 * @param string $target The name of the user whose contributions are listed.
+	 * @param \MediaWiki\User\User $viewer
+	 * @return string The HTML of the page.
+	 */
+	private function renderContributions( string $target, $viewer ): string {
+		RequestContext::getMain()->setUser( $viewer );
+		$context = new DerivativeContext( RequestContext::getMain() );
+		$context->setUser( $viewer );
+		$context->setRequest( new FauxRequest( [] ) );
+		$context->setTitle( SpecialPage::getTitleFor( 'Contributions', $target ) );
+		$output = new OutputPage( $context );
+		$context->setOutput( $output );
+
+		$page = $this->getServiceContainer()->getSpecialPageFactory()->getPage( 'Contributions' );
+		$page->setContext( $context );
+
+		$this->enableBaseClassAcl();
+		try {
+			$page->execute( $target );
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+
+		return $output->getHTML();
+	}
+
+	/**
+	 * Special:Contributions shows the title of each page edited and the
+	 * summary of the edit: the lines about a page the viewer cannot read must
+	 * be left out.
+	 */
+	public function testContributionsOmitRestrictedPageForAnonymous(): void {
+		[ $editor, $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+
+		$html = $this->renderContributions( $editor->getName(), $this->getAnonUser() );
+
+		$this->assertStringContainsString( $publicTitle->getPrefixedText(), $html );
+		$this->assertStringContainsString( 'Public summary', $html );
+		$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html );
+		$this->assertStringNotContainsString( 'Secret summary', $html );
+	}
+
+	/**
+	 * A user allowed to read the page still sees its lines in
+	 * Special:Contributions.
+	 */
+	public function testContributionsShowRestrictedPageForRegisteredUser(): void {
+		[ $editor, , $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+
+		$html = $this->renderContributions( $editor->getName(), $this->getTestUser()->getUser() );
+
+		$this->assertStringContainsString( $restrictedTitle->getPrefixedText(), $html );
+		$this->assertStringContainsString( 'Secret summary', $html );
+	}
+
+	/**
+	 * Special:Contributions included in a page ({{Special:Contributions/…}},
+	 * as in the template of user pages) must leave out the same lines.
+	 */
+	public function testIncludedContributionsOmitRestrictedPageForAnonymous(): void {
+		[ $editor, $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+		$anon = $this->getAnonUser();
+		RequestContext::getMain()->setUser( $anon );
+
+		$this->enableBaseClassAcl();
+		try {
+			$html = $this->getServiceContainer()->getParserFactory()->create()->parse(
+				'{{Special:Contributions/' . $editor->getName() . '}}',
+				Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Host' ),
+				ParserOptions::newFromUser( $anon )
+			)->getRawText();
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+
+		$this->assertStringContainsString( 'Public summary', $html );
+		$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html );
+		$this->assertStringNotContainsString( 'Secret summary', $html );
+	}
+
+	/**
+	 * The contributions feed (action=feedcontributions) must leave out the
+	 * edits of pages the user cannot read. Core already checks the read
+	 * permission for the revisions it lists; the hook covers the items
+	 * StructuredDiscussions adds (see the test below).
+	 */
+	public function testContributionsFeedOmitsRestrictedPageForAnonymous(): void {
+		[ $editor, $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+		$anon = $this->getAnonUser();
+
+		RequestContext::getMain()->setUser( $anon );
+		$context = new DerivativeContext( RequestContext::getMain() );
+		$context->setRequest( new FauxRequest( [
+			'action' => 'feedcontributions',
+			'user' => $editor->getName(),
+		] ) );
+		$context->setUser( $anon );
+		$this->clearHook( 'ApiCheckCanExecute' );
+
+		$this->enableBaseClassAcl();
+		try {
+			$main = new ApiMain( $context );
+			$main->execute();
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+
+		$titles = array_map(
+			static fn ( $item ) => $item->getTitle(),
+			$main->getResult()->getResultData( [ '_feeditems' ] ) ?? []
+		);
+		$this->assertContains( $publicTitle->getPrefixedText(), $titles );
+		$this->assertNotContains( $restrictedTitle->getPrefixedText(), $titles );
+	}
+
+	/**
+	 * Build a contributions line added by StructuredDiscussions (Flow) for a
+	 * post on the board of a page.
+	 */
+	private function makeFlowContributionRow( Title $board ): object {
+		if ( !class_exists( \Flow\Formatter\FormatterRow::class ) ) {
+			$this->markTestSkipped( 'StructuredDiscussions (Flow) is not installed' );
+		}
+		$workflow = $this->createMock( \Flow\Model\Workflow::class );
+		$workflow->method( 'getOwnerTitle' )->willReturn( $board );
+		$row = new \Flow\Formatter\FormatterRow();
+		$row->workflow = $workflow;
+
+		return $row;
+	}
+
+	/**
+	 * The lines StructuredDiscussions adds to Special:Contributions (the
+	 * title of a topic and the board it is on) must be hidden when the board
+	 * cannot be read, as must the items it adds to the contributions feed.
+	 */
+	public function testFlowContributionsHiddenForAnonymous(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$anon = $this->getAnonUser();
+		$context = new DerivativeContext( RequestContext::getMain() );
+		$context->setUser( $anon );
+		$pager = $this->createMock( \MediaWiki\Pager\ContributionsPager::class );
+		$pager->method( 'getUser' )->willReturn( $anon );
+
+		foreach ( [ $publicTitle, $restrictedTitle ] as $title ) {
+			$row = $this->makeFlowContributionRow( $title );
+			$ret = 'Secret topic';
+			$classes = [ 'mw-flow-contribution' ];
+			$attribs = [ 'data-x' => 'y' ];
+			TestableSemanticACL::onContributionsLineEnding( $pager, $ret, $row, $classes, $attribs );
+			$feedItem = new \MediaWiki\Feed\FeedItem( 'Secret topic', '', '' );
+			$keep = TestableSemanticACL::onApiFeedContributions__feedItem( $row, $context, $feedItem );
+
+			if ( $title === $publicTitle ) {
+				$this->assertSame( 'Secret topic', $ret, 'A line about a readable board should be kept' );
+				$this->assertTrue( $keep );
+				$this->assertNotNull( $feedItem );
+			} else {
+				$this->assertSame( [ '', [], [] ], [ $ret, $classes, $attribs ] );
+				$this->assertFalse( $keep );
+				$this->assertNull( $feedItem );
+			}
 		}
 	}
 

@@ -2,6 +2,18 @@
 
 All notable changes to the SemanticACL extension are documented in this file.
 
+## Unreleased
+
+* Fix restricted pages leaking through Special:Contributions, which
+  listed their title and the summary of each edit to users who cannot
+  read them, including where the special page is included in another
+  page (`{{Special:Contributions/…}}`, as in user page templates). The
+  lines about such pages are now hidden, as are the lines of
+  Special:DeletedContributions. The lines and feed items
+  StructuredDiscussions (Flow) adds for a board that cannot be read are
+  hidden too; Flow must be loaded before SemanticACL for its lines to be
+  hidden
+
 ## 0.6.0 (2026-12-01)
 
 * **Behaviour change:** incomplete or mistyped restrictions now deny

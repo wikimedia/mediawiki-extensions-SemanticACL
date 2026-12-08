@@ -550,6 +550,100 @@ class SemanticACL {
 	}
 
 	/**
+	 * Hide the lines of Special:Contributions about pages the user cannot
+	 * read: they show the title of the page and the summary of the edit.
+	 *
+	 * The line is emptied rather than removed from the query results, so the
+	 * pager still finds the extra row it fetches to know whether there is a
+	 * next page; ContributionsPager::formatRow() then outputs an HTML comment
+	 * in its place. This also covers the inclusion of the special page in
+	 * another page ({{Special:Contributions/…}}), rendered for the user
+	 * viewing the page, or for an anonymous user when the result is cached.
+	 *
+	 * The lines StructuredDiscussions (Flow) adds are formatted by its own
+	 * handler of this hook, which must run before this one: load Flow before
+	 * SemanticACL.
+	 *
+	 * @param \MediaWiki\Pager\ContributionsPager $pager
+	 * @param string &$ret The HTML of the line.
+	 * @param \stdClass|\Flow\Formatter\FormatterRow $row The row of the line.
+	 * @param string[] &$classes
+	 * @param array &$attribs
+	 */
+	public static function onContributionsLineEnding( $pager, &$ret, $row, &$classes, &$attribs ) {
+		if ( !static::canReadContributionRow( $row, $pager->getUser() ) ) {
+			$ret = '';
+			$classes = [];
+			$attribs = [];
+		}
+	}
+
+	/**
+	 * Hide the lines of Special:DeletedContributions about pages the user
+	 * cannot read.
+	 *
+	 * @see onContributionsLineEnding()
+	 * @param \MediaWiki\Pager\ContributionsPager $pager
+	 * @param string &$ret
+	 * @param \stdClass|\Flow\Formatter\FormatterRow $row
+	 * @param string[] &$classes
+	 * @param array &$attribs
+	 */
+	public static function onDeletedContributionsLineEnding( $pager, &$ret, $row, &$classes, &$attribs ) {
+		static::onContributionsLineEnding( $pager, $ret, $row, $classes, $attribs );
+	}
+
+	// phpcs:disable MediaWiki.NamingConventions.LowerCamelFunctionsName.FunctionName
+
+	/**
+	 * Leave out of the contributions feed (action=feedcontributions) the
+	 * edits of pages the user cannot read.
+	 *
+	 * @param \stdClass|\Flow\Formatter\FormatterRow $row
+	 * @param \MediaWiki\Context\IContextSource $context
+	 * @param \MediaWiki\Feed\FeedItem|null &$feedItem
+	 * @return bool False to leave the item out.
+	 */
+	public static function onApiFeedContributions__feedItem( $row, $context, &$feedItem ) {
+		if ( !static::canReadContributionRow( $row, $context->getUser() ) ) {
+			$feedItem = null;
+			return false;
+		}
+		return true;
+	}
+
+	// phpcs:enable
+
+	/**
+	 * Whether a user can read the page a row of a contributions pager is
+	 * about.
+	 *
+	 * @param \stdClass|\Flow\Formatter\FormatterRow $row A row of the revision query, or a row added by
+	 *   StructuredDiscussions (Flow), about a post of a board.
+	 * @param \MediaWiki\User\User $user
+	 * @return bool False when the page cannot be read or cannot be found.
+	 */
+	protected static function canReadContributionRow( $row, $user ): bool {
+		try {
+			if ( $row instanceof \Flow\Formatter\FormatterRow ) {
+				$title = $row->workflow->getOwnerTitle();
+			} elseif ( isset( $row->page_namespace ) && isset( $row->page_title ) ) {
+				$title = Title::makeTitle( (int)$row->page_namespace, $row->page_title );
+			} elseif ( isset( $row->ar_namespace ) && isset( $row->ar_title ) ) {
+				// Special:DeletedContributions.
+				$title = Title::makeTitle( (int)$row->ar_namespace, $row->ar_title );
+			} else {
+				// A row of another extension, not about a page.
+				return true;
+			}
+		} catch ( \Throwable $e ) {
+			return false;
+		}
+
+		return $title !== null && static::hasPermission( $title, 'read', $user, false );
+	}
+
+	/**
 	 * Refuse to browse the semantic data of a page the current user cannot
 	 * read through the API (action=smwbrowse&browse=subject).
 	 *
