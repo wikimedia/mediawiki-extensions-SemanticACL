@@ -359,6 +359,47 @@ class SemanticACL {
 			static::filterApiQueryResult( $module );
 		} elseif ( $module->getModuleName() === 'smwbrowse' ) {
 			static::filterSmwBrowseResult( $module );
+		} elseif ( $module->getModuleName() === 'feedrecentchanges' ) {
+			static::filterApiFeedResult( $module );
+		}
+	}
+
+	/**
+	 * Remove from the feed of Special:RecentChanges and
+	 * Special:RecentChangesLinked (action=feedrecentchanges, which their
+	 * ?feed= URLs redirect to) the items about pages the user cannot read.
+	 *
+	 * MediaWiki leaves out the diff of such a page, but not its title and the
+	 * summary of the edit. The items are built from the rows of the special
+	 * page without any hook, so they are filtered here, on their title, which
+	 * is the page of the change. A log entry is an item about its target:
+	 * the page a readable page was moved to still shows in the description of
+	 * the item.
+	 *
+	 * The classes printing the feeds (see onRegistration()) leave these
+	 * items out too; this filter does not depend on the wiki leaving those
+	 * classes to SemanticACL. The feeds of the watchlist and of the
+	 * contributions need no filtering here: action=feedwatchlist is built
+	 * from list=watchlist, filtered by filterApiQueryResult(), and
+	 * action=feedcontributions by onApiFeedContributions__feedItem().
+	 *
+	 * @param \MediaWiki\Api\ApiBase $module
+	 */
+	protected static function filterApiFeedResult( $module ) {
+		$result = $module->getResult();
+		$items = $result->getResultData( [ '_feeditems' ] );
+		if ( !is_array( $items ) ) {
+			return;
+		}
+
+		$user = $module->getUser();
+		$kept = array_values( array_filter( $items, static function ( $item ) use ( $user ) {
+			$title = $item instanceof \MediaWiki\Feed\FeedItem ? Title::newFromText( (string)$item->title ) : null;
+			return $title && ( $title->getNamespace() < 0 || static::hasPermission( $title, 'read', $user, false ) );
+		} ) );
+
+		if ( count( $kept ) !== count( $items ) ) {
+			$result->addValue( null, '_feeditems', $kept, ApiResult::OVERRIDE | ApiResult::NO_VALIDATE );
 		}
 	}
 
@@ -613,6 +654,233 @@ class SemanticACL {
 	}
 
 	// phpcs:enable
+
+	/**
+	 * Leave out of Special:RecentChanges, Special:Watchlist and
+	 * Special:RecentChangesLinked, in their default (one line per change)
+	 * mode, the changes to pages the user cannot read: a line shows the
+	 * title of the page and the summary of the edit, or the action of a log
+	 * entry.
+	 *
+	 * Returning false drops the line: the special page then takes the next
+	 * row instead, so the list still shows as many lines as asked for when
+	 * there are enough. The lines StructuredDiscussions (Flow) adds are about
+	 * its board, recorded as the page of the change, and dropped the same way.
+	 *
+	 * @param \MediaWiki\RecentChanges\ChangesList $changesList
+	 * @param string &$s The HTML of the line.
+	 * @param \MediaWiki\RecentChanges\RecentChange $rc
+	 * @param string[] &$classes
+	 * @param array &$attribs
+	 * @return bool False to drop the line.
+	 */
+	public static function onOldChangesListRecentChangesLine( $changesList, &$s, $rc, &$classes, &$attribs ) {
+		return static::canReadRecentChange( $rc, $changesList->getUser() );
+	}
+
+	/**
+	 * Leave out of the grouped mode of the changes lists (the "Group changes
+	 * by page" preference) the changes to pages the user cannot read: the
+	 * line of a change within a group of changes.
+	 *
+	 * A group whose lines were all dropped is not shown at all. Its header
+	 * shows the title of the page, the same for all its lines, except for
+	 * log entries, grouped by type of log: the header of such a group lists
+	 * the users who made the hidden entries along with the others, but no
+	 * title or summary.
+	 *
+	 * @param \MediaWiki\RecentChanges\EnhancedChangesList $changesList
+	 * @param array &$data
+	 * @param \MediaWiki\RecentChanges\RCCacheEntry[] $block
+	 * @param \MediaWiki\RecentChanges\RCCacheEntry $rc
+	 * @param string[] &$classes
+	 * @param array &$attribs
+	 * @return bool False to drop the line.
+	 */
+	public static function onEnhancedChangesListModifyLineData(
+		$changesList, &$data, $block, $rc, &$classes, &$attribs
+	) {
+		return static::canReadRecentChange( $rc, $changesList->getUser() );
+	}
+
+	/**
+	 * Leave out of the grouped mode of the changes lists the changes to pages
+	 * the user cannot read: the line of a change shown on its own.
+	 *
+	 * @param \MediaWiki\RecentChanges\EnhancedChangesList $changesList
+	 * @param array &$data
+	 * @param \MediaWiki\RecentChanges\RCCacheEntry $rc
+	 * @return bool False to drop the line.
+	 */
+	public static function onEnhancedChangesListModifyBlockLineData( $changesList, &$data, $rc ) {
+		return static::canReadRecentChange( $rc, $changesList->getUser() );
+	}
+
+	/**
+	 * Hide the entries of Special:Log about pages the user cannot read: an
+	 * entry shows the title of the page, the action and its reason.
+	 *
+	 * The hook cannot drop an entry, so its content is emptied and the line
+	 * is marked hidden.
+	 *
+	 * @param \MediaWiki\Logging\LogEventsList $list
+	 * @param string &$ret The HTML of the line.
+	 * @param \MediaWiki\Logging\LogEntry $entry
+	 * @param string[] &$classes
+	 * @param array &$attribs
+	 */
+	public static function onLogEventsListLineEnding( $list, &$ret, $entry, &$classes, &$attribs ) {
+		if ( !static::canReadLogEntry( $entry, $list->getUser() ) ) {
+			static::hideLine( $ret, $classes, $attribs );
+		}
+	}
+
+	/**
+	 * Hide the lines of Special:NewPages about pages the user cannot read: a
+	 * line shows the title of the page and the summary of its creation.
+	 *
+	 * The hook cannot drop a line, so its content is emptied and the line is
+	 * marked hidden.
+	 *
+	 * @param \MediaWiki\Pager\NewPagesPager $pager
+	 * @param string &$ret The HTML of the line.
+	 * @param \stdClass $row
+	 * @param string[] &$classes
+	 * @param array &$attribs
+	 */
+	public static function onNewPagesLineEnding( $pager, &$ret, $row, &$classes, &$attribs ) {
+		$title = Title::makeTitleSafe( (int)$row->rc_namespace, $row->rc_title );
+		if ( !$title || !static::hasPermission( $title, 'read', $pager->getUser(), false ) ) {
+			static::hideLine( $ret, $classes, $attribs );
+		}
+	}
+
+	/**
+	 * Replace the classes producing the RSS and Atom feeds with ones leaving
+	 * out the items about pages the reader cannot read
+	 * (SemanticACLRSSFeed and SemanticACLAtomFeed).
+	 *
+	 * MediaWiki builds several feeds without checking whether the reader can
+	 * read the pages of their items, and offers no hook to leave an item out
+	 * nor to change the output of a feed, which is printed item by item.
+	 * Every feed is printed by the class $wgFeedClasses gives for its format,
+	 * though, which makes it the one place to filter them all: in
+	 * particular the feed of Special:NewPages, each item of which holds the
+	 * whole wikitext of a new page, and the feeds of the API (recent
+	 * changes, watchlist, contributions).
+	 *
+	 * This registration callback runs once LocalSettings.php and the
+	 * configuration of every extension are loaded. A class is only replaced
+	 * if it is still the one of MediaWiki: a class set by the wiki or by
+	 * another extension is left alone, and the feeds it prints are then not
+	 * filtered. That cannot be logged here, as logging is not set up yet.
+	 * The "config" of extension.json cannot be used instead: the default
+	 * values of MediaWiki take precedence over it.
+	 */
+	public static function onRegistration(): void {
+		$replacements = [
+			'rss' => [ \MediaWiki\Feed\RSSFeed::class, SemanticACLRSSFeed::class ],
+			'atom' => [ \MediaWiki\Feed\AtomFeed::class, SemanticACLAtomFeed::class ],
+		];
+		foreach ( $replacements as $format => [ $coreClass, $class ] ) {
+			$current = $GLOBALS['wgFeedClasses'][$format] ?? null;
+			if ( is_string( $current ) && ltrim( $current, '\\' ) === $coreClass ) {
+				$GLOBALS['wgFeedClasses'][$format] = $class;
+			}
+		}
+	}
+
+	/**
+	 * Whether the current user can read the page an item of a feed is about,
+	 * given by the title of the item.
+	 *
+	 * The items built by MediaWiki (new pages, recent changes, watchlist,
+	 * contributions, history) are titled with the page they are about. An
+	 * item whose title is not a page, such as one about a topic added by
+	 * StructuredDiscussions (Flow), is checked as if it was one: if no such
+	 * page is restricted, it is output. The items of Flow are left out
+	 * beforehand by onApiFeedContributions__feedItem().
+	 *
+	 * @param \MediaWiki\Feed\FeedItem $item
+	 * @return bool
+	 */
+	public static function canReadFeedItem( $item ): bool {
+		$title = Title::newFromText( (string)$item->title );
+		if ( !$title || $title->isExternal() || $title->getNamespace() < 0 ) {
+			return true;
+		}
+		return static::hasPermission( $title, 'read', RequestContext::getMain()->getUser(), false );
+	}
+
+	/**
+	 * Empty a line of a list and mark it hidden, for the hooks that cannot
+	 * drop the line.
+	 *
+	 * @param string &$ret
+	 * @param string[] &$classes
+	 * @param array &$attribs
+	 */
+	protected static function hideLine( &$ret, &$classes, &$attribs ) {
+		$ret = '';
+		$classes = [];
+		$attribs = [ 'hidden' => 'hidden' ];
+	}
+
+	/**
+	 * Whether a user can read the page of a change listed by
+	 * Special:RecentChanges and the other changes lists.
+	 *
+	 * @param \MediaWiki\RecentChanges\RecentChange $rc
+	 * @param \MediaWiki\User\User $user
+	 * @return bool
+	 */
+	protected static function canReadRecentChange( $rc, $user ): bool {
+		if ( $rc->getAttribute( 'rc_source' ) === \MediaWiki\RecentChanges\RecentChange::SRC_LOG ) {
+			try {
+				$entry = \MediaWiki\Logging\DatabaseLogEntry::newFromRow( $rc->getAttributes() );
+			} catch ( \Throwable $e ) {
+				return false;
+			}
+			return static::canReadLogEntry( $entry, $user );
+		}
+
+		$title = Title::makeTitleSafe(
+			(int)$rc->getAttribute( 'rc_namespace' ),
+			(string)$rc->getAttribute( 'rc_title' )
+		);
+		return $title !== null && static::hasPermission( $title, 'read', $user, false );
+	}
+
+	/**
+	 * Whether a user can read the pages a log entry is about: its target,
+	 * and the page it was moved or merged to, whose title the entry shows
+	 * too (after a move, the old title is a redirect anyone can read).
+	 *
+	 * @param \MediaWiki\Logging\LogEntry $entry
+	 * @param \MediaWiki\User\User $user
+	 * @return bool
+	 */
+	protected static function canReadLogEntry( $entry, $user ): bool {
+		$titles = [ Title::newFromLinkTarget( $entry->getTarget() ) ];
+		$parameters = $entry->getParameters();
+		if ( in_array( $entry->getType(), [ 'move', 'merge' ], true ) ) {
+			foreach ( [ '4::target', '4::dest' ] as $key ) {
+				if ( isset( $parameters[$key] ) && is_string( $parameters[$key] ) ) {
+					$titles[] = Title::newFromText( $parameters[$key] );
+				}
+			}
+		}
+
+		foreach ( $titles as $title ) {
+			if ( !$title ) {
+				return false;
+			}
+			if ( $title->getNamespace() >= 0 && !static::hasPermission( $title, 'read', $user, false ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
 
 	/**
 	 * Whether a user can read the page a row of a contributions pager is

@@ -2230,20 +2230,33 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 	 * @return string The HTML of the page.
 	 */
 	private function renderContributions( string $target, $viewer ): string {
+		return $this->renderSpecialPage( 'Contributions', $target, $viewer );
+	}
+
+	/**
+	 * Render a special page for a viewer.
+	 *
+	 * @param string $name The canonical name of the special page.
+	 * @param string|null $subPage
+	 * @param \MediaWiki\User\User $viewer
+	 * @param array $params The parameters of the request.
+	 * @return string The HTML of the page.
+	 */
+	private function renderSpecialPage( string $name, ?string $subPage, $viewer, array $params = [] ): string {
 		RequestContext::getMain()->setUser( $viewer );
 		$context = new DerivativeContext( RequestContext::getMain() );
 		$context->setUser( $viewer );
-		$context->setRequest( new FauxRequest( [] ) );
-		$context->setTitle( SpecialPage::getTitleFor( 'Contributions', $target ) );
+		$context->setRequest( new FauxRequest( $params ) );
+		$context->setTitle( SpecialPage::getTitleFor( $name, $subPage ) );
 		$output = new OutputPage( $context );
 		$context->setOutput( $output );
 
-		$page = $this->getServiceContainer()->getSpecialPageFactory()->getPage( 'Contributions' );
+		$page = $this->getServiceContainer()->getSpecialPageFactory()->getPage( $name );
 		$page->setContext( $context );
 
 		$this->enableBaseClassAcl();
 		try {
-			$page->execute( $target );
+			$page->execute( $subPage );
 		} finally {
 			$this->disableBaseClassAcl();
 		}
@@ -2338,6 +2351,213 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		);
 		$this->assertContains( $publicTitle->getPrefixedText(), $titles );
 		$this->assertNotContains( $restrictedTitle->getPrefixedText(), $titles );
+	}
+
+	/**
+	 * Special:RecentChanges shows the title of each page changed and the
+	 * summary of the change: the changes to a page the viewer cannot read
+	 * must be left out, in the default mode (one line per change) as in the
+	 * grouped mode, where a group of changes to a page is shown under its
+	 * title.
+	 */
+	public function testRecentChangesOmitRestrictedPageForAnonymous(): void {
+		[ , $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+		// A second change, so the grouped mode shows a group for the page.
+		$this->createPage( $restrictedTitle, '[[Visible to::users]] Members only, again.', 'Secret summary 2' );
+
+		foreach ( [ 'one line per change' => 0, 'grouped' => 1 ] as $mode => $enhanced ) {
+			$html = $this->renderSpecialPage( 'Recentchanges', null, $this->getAnonUser(), [
+				'enhanced' => $enhanced, 'days' => 1, 'limit' => 50,
+			] );
+
+			$this->assertStringContainsString( 'Public summary', $html, $mode );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html, $mode );
+			$this->assertStringNotContainsString( 'Secret summary', $html, $mode );
+		}
+	}
+
+	/**
+	 * A user allowed to read the page still sees its changes in
+	 * Special:RecentChanges.
+	 */
+	public function testRecentChangesShowRestrictedPageForRegisteredUser(): void {
+		[ , , $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+
+		foreach ( [ 'one line per change' => 0, 'grouped' => 1 ] as $mode => $enhanced ) {
+			$html = $this->renderSpecialPage( 'Recentchanges', null, $this->getTestUser()->getUser(), [
+				'enhanced' => $enhanced, 'days' => 1, 'limit' => 50,
+			] );
+
+			$this->assertStringContainsString( 'Secret summary', $html, $mode );
+		}
+	}
+
+	/**
+	 * Add a log entry, also recorded in the recent changes.
+	 *
+	 * @param string $type
+	 * @param string $subtype
+	 * @param Title $target
+	 * @param string $comment
+	 * @param array $parameters
+	 */
+	private function addLogEntry(
+		string $type, string $subtype, Title $target, string $comment, array $parameters = []
+	): void {
+		$entry = new \MediaWiki\Logging\ManualLogEntry( $type, $subtype );
+		$entry->setPerformer( $this->getTestSysop()->getUser() );
+		$entry->setTarget( $target );
+		$entry->setComment( $comment );
+		$entry->setParameters( $parameters );
+		$entry->publish( $entry->insert() );
+		DeferredUpdates::doUpdates();
+	}
+
+	/**
+	 * Special:Log, and the log entries of Special:RecentChanges, show the
+	 * title of the page and the reason of the action: the entries about a
+	 * page the viewer cannot read must be hidden, including a move of a page
+	 * to a restricted title, whose old title (a redirect) can be read.
+	 */
+	public function testLogOmitsRestrictedPageForAnonymous(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$this->addLogEntry( 'delete', 'delete', $publicTitle, 'Public reason' );
+		$this->addLogEntry( 'delete', 'delete', $restrictedTitle, 'Secret reason' );
+		$this->addLogEntry( 'move', 'move', $publicTitle, 'Secret move', [
+			'4::target' => $restrictedTitle->getPrefixedText(),
+			'5::noredir' => '0',
+		] );
+
+		$pages = [
+			'Special:Log' => $this->renderSpecialPage( 'Log', null, $this->getAnonUser() ),
+			'Special:RecentChanges' => $this->renderSpecialPage( 'Recentchanges', null, $this->getAnonUser(), [
+				'enhanced' => 0, 'days' => 1, 'limit' => 50,
+			] ),
+			'Special:RecentChanges, grouped' => $this->renderSpecialPage( 'Recentchanges', null, $this->getAnonUser(), [
+				'enhanced' => 1, 'days' => 1, 'limit' => 50,
+			] ),
+		];
+		foreach ( $pages as $page => $html ) {
+			$this->assertStringContainsString( 'Public reason', $html, $page );
+			$this->assertStringNotContainsString( 'Secret reason', $html, $page );
+			$this->assertStringNotContainsString( 'Secret move', $html, $page );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html, $page );
+		}
+	}
+
+	/**
+	 * Special:NewPages shows the title of each new page and the summary of
+	 * its creation: the lines about a page the viewer cannot read must be
+	 * hidden.
+	 */
+	public function testNewPagesOmitRestrictedPageForAnonymous(): void {
+		[ , $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+
+		$html = $this->renderSpecialPage( 'Newpages', null, $this->getAnonUser() );
+
+		$this->assertStringContainsString( $publicTitle->getPrefixedText(), $html );
+		$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html );
+		$this->assertStringNotContainsString( 'Secret summary', $html );
+
+		$html = $this->renderSpecialPage( 'Newpages', null, $this->getTestUser()->getUser() );
+		$this->assertStringContainsString( 'Secret summary', $html, 'A user allowed to read the page still sees it' );
+	}
+
+	/**
+	 * The feeds are printed item by item without any hook: SemanticACL
+	 * replaces the classes printing them, unless the wiki or another
+	 * extension set its own.
+	 */
+	public function testFeedClassesReplaced(): void {
+		$feedClasses = $this->getServiceContainer()->getMainConfig()->get( 'FeedClasses' );
+
+		$this->assertSame( \MediaWiki\Extension\SemanticACL\SemanticACLRSSFeed::class, $feedClasses['rss'] );
+		$this->assertSame( \MediaWiki\Extension\SemanticACL\SemanticACLAtomFeed::class, $feedClasses['atom'] );
+
+		$backup = $GLOBALS['wgFeedClasses'];
+		try {
+			$GLOBALS['wgFeedClasses'] = [ 'rss' => 'OtherRSSFeed', 'atom' => \MediaWiki\Feed\AtomFeed::class ];
+			SemanticACL::onRegistration();
+			$this->assertSame(
+				[ 'rss' => 'OtherRSSFeed', 'atom' => \MediaWiki\Extension\SemanticACL\SemanticACLAtomFeed::class ],
+				$GLOBALS['wgFeedClasses'],
+				'Only the classes of MediaWiki should be replaced'
+			);
+		} finally {
+			$GLOBALS['wgFeedClasses'] = $backup;
+		}
+	}
+
+	/**
+	 * Each item of the feed of Special:NewPages holds the whole wikitext of
+	 * the new page, and MediaWiki does not check whether the reader can read
+	 * it: the items about pages the reader cannot read must be left out.
+	 */
+	public function testNewPagesFeedOmitsRestrictedPageForAnonymous(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+
+		foreach ( [ 'atom', 'rss' ] as $format ) {
+			// The Atom feed links to itself with the URL of the global request.
+			$request = new FauxRequest( [ 'feed' => $format ] );
+			$request->setRequestURL( '/index.php?title=Special:NewPages&feed=' . $format );
+			$this->setRequest( $request );
+
+			ob_start();
+			try {
+				$this->renderSpecialPage( 'Newpages', null, $this->getAnonUser(), [ 'feed' => $format ] );
+			} finally {
+				$feed = ob_get_clean();
+			}
+
+			$this->assertStringContainsString( $publicTitle->getPrefixedText(), $feed, $format );
+			$this->assertStringContainsString( 'Public content.', $feed, $format );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $feed, $format );
+			$this->assertStringNotContainsString( 'Members only.', $feed, $format );
+		}
+	}
+
+	/**
+	 * The feed of Special:RecentChanges (action=feedrecentchanges, which its
+	 * ?feed= URL redirects to) leaves out the diff of a page the reader cannot
+	 * read, but not its title and the summary: such items must be left out.
+	 */
+	public function testRecentChangesFeedOmitsRestrictedPageForAnonymous(): void {
+		[ , $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+
+		$items = $this->runApiFeedRequest(
+			[ 'action' => 'feedrecentchanges', 'days' => 1, 'limit' => 50 ],
+			$this->getAnonUser()
+		);
+		$titles = array_map( static fn ( $item ) => $item->title, $items );
+
+		$this->assertContains( $publicTitle->getPrefixedText(), $titles );
+		$this->assertNotContains( $restrictedTitle->getPrefixedText(), $titles );
+		$this->assertStringNotContainsString( 'Secret summary', json_encode( array_map( 'get_object_vars', $items ) ) );
+	}
+
+	/**
+	 * Run a feed module of the API.
+	 *
+	 * @param array $params
+	 * @param \MediaWiki\User\User $user
+	 * @return \MediaWiki\Feed\FeedItem[]
+	 */
+	private function runApiFeedRequest( array $params, $user ): array {
+		RequestContext::getMain()->setUser( $user );
+		$context = new DerivativeContext( RequestContext::getMain() );
+		$context->setRequest( new FauxRequest( $params ) );
+		$context->setUser( $user );
+		$this->clearHook( 'ApiCheckCanExecute' );
+
+		$this->enableBaseClassAcl();
+		try {
+			$main = new ApiMain( $context );
+			$main->execute();
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+
+		return $main->getResult()->getResultData( [ '_feeditems' ] ) ?? [];
 	}
 
 	/**

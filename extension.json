@@ -25,8 +25,11 @@
 		}
 	},
 	"AutoloadClasses": {
-		"MediaWiki\\Extension\\SemanticACL\\SemanticACL": "SemanticACL.class.php"
+		"MediaWiki\\Extension\\SemanticACL\\SemanticACL": "SemanticACL.class.php",
+		"MediaWiki\\Extension\\SemanticACL\\SemanticACLAtomFeed": "includes/SemanticACLAtomFeed.php",
+		"MediaWiki\\Extension\\SemanticACL\\SemanticACLRSSFeed": "includes/SemanticACLRSSFeed.php"
 	},
+	"callback": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onRegistration",
 	"config": {
 		"SemanticACLWhitelistIPs": {
 			"value": null,
@@ -51,6 +54,11 @@
 		"ContributionsLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onContributionsLineEnding",
 		"DeletedContributionsLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onDeletedContributionsLineEnding",
 		"ApiFeedContributions::feedItem": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiFeedContributions__feedItem",
+		"OldChangesListRecentChangesLine": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onOldChangesListRecentChangesLine",
+		"EnhancedChangesListModifyLineData": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onEnhancedChangesListModifyLineData",
+		"EnhancedChangesListModifyBlockLineData": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onEnhancedChangesListModifyBlockLineData",
+		"LogEventsListLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onLogEventsListLineEnding",
+		"NewPagesLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onNewPagesLineEnding",
 		"ApiCheckCanExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiCheckCanExecute",
 		"SMW::Property::initProperties": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSMWPropertyinitProperties",
 		"SMW::Store::AfterQueryResultLookupComplete": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSMWStoreAfterQueryResultLookupComplete",

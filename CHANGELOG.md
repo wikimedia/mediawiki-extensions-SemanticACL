@@ -13,6 +13,28 @@ All notable changes to the SemanticACL extension are documented in this file.
   StructuredDiscussions (Flow) adds for a board that cannot be read are
   hidden too; Flow must be loaded before SemanticACL for its lines to be
   hidden
+* Fix restricted pages leaking through the other lists of changes, which
+  showed their title and the summary of each change or the reason of
+  each log entry:
+  * Special:RecentChanges, Special:Watchlist and
+    Special:RecentChangesLinked, in both display modes (one line per
+    change and grouped by page). In grouped mode, the header of a group of
+    log entries still counts the users who made the hidden entries
+  * Special:Log, including a move of a readable page to a restricted
+    title
+  * Special:NewPages
+* Fix restricted pages leaking through the RSS and Atom feeds. Each item
+  of the feed of Special:NewPages (`Special:NewPages?feed=atom`) held the
+  whole wikitext of the new page, and the feed of the recent changes
+  (`action=feedrecentchanges`, which `Special:RecentChanges?feed=atom`
+  redirects to) the title and the summary of each change. MediaWiki
+  prints feeds item by item without any hook, so SemanticACL now replaces
+  the classes printing them (`$wgFeedClasses`) with ones leaving out the
+  items about pages the reader cannot read. This covers every feed of the
+  wiki. A class set by the wiki or by another extension is left alone,
+  and the feeds it prints are then not filtered. A log entry of a feed is
+  about its target only: a move of a readable page to a restricted title
+  still shows the new title in the description of the item
 
 ## 0.6.0 (2026-12-01)
 
