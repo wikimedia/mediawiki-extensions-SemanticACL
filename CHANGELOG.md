@@ -59,6 +59,21 @@ All notable changes to the SemanticACL extension are documented in this file.
     pages; the page then follows its own restrictions
   * the result is cached for a day per deleted revision
 
+* Fix moved pages leaking under their former title. Changes, log entries
+  and feed items keep the title a page had when they were made; once a
+  restricted page is moved, that title is a redirect, or nothing, that
+  anyone can read, so the summaries of its edits, the reasons of its log
+  entries and, in the feeds, its content were shown. The page is now
+  followed from a former title: by its page id where there is one, by the
+  revision a feed item links to, and otherwise through the redirect left
+  behind and the moves logged from that title. As a side effect, the
+  changes made to a redirect to a restricted page are hidden
+* Fix changes of category membership (`$wgRCWatchCategoryMembership`)
+  naming a restricted page added to or removed from a readable category.
+  In `list=recentchanges` of the API, such a change is left out for
+  users who are not `sacl-exempt` when it is asked for with its comment
+  but without its ids (`rcprop=ids`), as the page cannot be told
+
 ## 0.6.0 (2026-12-01)
 
 * **Behaviour change:** incomplete or mistyped restrictions now deny

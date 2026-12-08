@@ -2645,6 +2645,138 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 	}
 
 	/**
+	 * What the lists of changes, the logs, the API and the feeds show to the
+	 * anonymous user.
+	 *
+	 * @param string $contributor The user whose contributions are listed.
+	 * @param array $rcParams Extra parameters for the recent changes.
+	 * @return string[] The output of each, by name.
+	 */
+	private function renderChangesForAnon( string $contributor, array $rcParams = [] ): array {
+		$anon = $this->getAnonUser();
+		$out = [];
+		foreach ( [ 'one line per change' => 0, 'grouped' => 1 ] as $mode => $enhanced ) {
+			// The list is built from the main request, see onFetchChangesList().
+			$this->setRequest( new FauxRequest( [ 'enhanced' => $enhanced ] ) );
+			$out["Special:RecentChanges, $mode"] = $this->renderSpecialPage( 'Recentchanges', null, $anon, [
+				'enhanced' => $enhanced, 'days' => 1, 'limit' => 50,
+			] + $rcParams );
+		}
+		$out['Special:NewPages'] = $this->renderSpecialPage( 'Newpages', null, $anon );
+		$out['Special:Log'] = $this->renderSpecialPage( 'Log', null, $anon );
+		$out['Special:Contributions'] = $this->renderContributions( $contributor, $anon );
+		$out['list=recentchanges'] = json_encode( $this->runApiRequest( [
+			'action' => 'query', 'list' => 'recentchanges', 'rcprop' => 'title|ids|comment|loginfo',
+			'rctype' => 'edit|new|log|categorize',
+		], $anon ) );
+		$out['list=recentchanges without ids'] = json_encode( $this->runApiRequest( [
+			'action' => 'query', 'list' => 'recentchanges', 'rcprop' => 'title|comment',
+			'rctype' => 'edit|new|log|categorize',
+		], $anon ) );
+		$out['list=logevents'] = json_encode( $this->runApiRequest( [
+			'action' => 'query', 'list' => 'logevents', 'leprop' => 'title|type|details|comment',
+		], $anon ) );
+		$out['feed of the recent changes'] = json_encode( array_map( 'get_object_vars', $this->runApiFeedRequest(
+			[ 'action' => 'feedrecentchanges', 'days' => 1, 'limit' => 50 ] + $rcParams,
+			$anon
+		) ) );
+
+		$request = new FauxRequest( [ 'feed' => 'atom' ] );
+		$request->setRequestURL( '/index.php?title=Special:NewPages&feed=atom' );
+		$this->setRequest( $request );
+		ob_start();
+		try {
+			$this->renderSpecialPage( 'Newpages', null, $anon, [ 'feed' => 'atom' ] );
+		} finally {
+			$out['feed of the new pages'] = ob_get_clean();
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Changes, log entries and feed items keep the title a page had when
+	 * they were made. Once a restricted page is moved, its former title is
+	 * nothing, or a redirect, that anyone can read: nothing about the page
+	 * must show under that title.
+	 */
+	public function testMovedRestrictedPageStaysHidden(): void {
+		// Tagging the redirect created below fails in the test database
+		// ("record has changed since last read" on the tag counters).
+		$this->overrideConfigValue( 'SoftwareTags', [] );
+		$editor = $this->getMutableTestUser()->getUser();
+		$oldTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_OldName' );
+		$newTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_NewName' );
+		$publicTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Public' );
+		$this->createPage( $publicTitle, '[[Visible to::public]] Public content.', 'Public summary', $editor );
+		$this->createPage( $oldTitle, '[[Visible to::users]] Members only.', 'Secret summary', $editor );
+		$status = $this->getServiceContainer()->getMovePageFactory()->newMovePage( $oldTitle, $newTitle )
+			->move( $this->getTestSysop()->getUser(), 'Secret move', false );
+		$this->assertTrue( $status->isOK(), 'The page should be moved' );
+		SMWCallableUpdate::releasePendingUpdates();
+		DeferredUpdates::doUpdates();
+
+		$needles = [ 'Secret summary', 'Secret move', 'NewName', 'OldName', 'Members only' ];
+		$states = [
+			'former title left empty' => static function () {
+			},
+			'former title turned into a redirect' => function () use ( $oldTitle, $newTitle, $editor ) {
+				$redirect = '#REDIRECT [[' . $newTitle->getPrefixedText() . ']]';
+				$this->createPage( $oldTitle, $redirect, 'Redirect', $editor );
+			},
+		];
+		foreach ( $states as $state => $setUp ) {
+			$setUp();
+			TestableSemanticACL::resetPermissionCache();
+
+			foreach ( $this->renderChangesForAnon( $editor->getName() ) as $name => $text ) {
+				if ( $name !== 'Special:Log' && !str_starts_with( $name, 'list=logevents' ) ) {
+					$this->assertStringContainsString( 'Public', $text, "$state, $name" );
+				}
+				foreach ( $needles as $needle ) {
+					$this->assertStringNotContainsString( $needle, $text, "$state, $name" );
+				}
+			}
+		}
+	}
+
+	/**
+	 * A change of category membership is recorded as a change to the
+	 * category, with a comment naming the page added to it: it must be left
+	 * out when that page cannot be read.
+	 */
+	public function testCategorizationOfRestrictedPageHidden(): void {
+		$this->overrideConfigValue( 'RCWatchCategoryMembership', true );
+		$editor = $this->getMutableTestUser()->getUser();
+		$prefix = 'SemanticACLTest_' . __FUNCTION__;
+		$publicTitle = Title::newFromText( $prefix . '_Public' );
+		$restrictedTitle = Title::newFromText( $prefix . '_Restricted' );
+		$this->createPage( $publicTitle,
+			"[[Visible to::public]] Public content. [[Category:{$prefix}_Category]]", 'Public summary', $editor );
+		$this->createPage( $restrictedTitle,
+			"[[Visible to::users]] Members only. [[Category:{$prefix}_Category]]", 'Secret summary', $editor );
+		$this->runJobs( [ 'minJobs' => 0 ] );
+
+		$sysopView = json_encode( $this->runApiRequest( [
+			'action' => 'query', 'list' => 'recentchanges', 'rcprop' => 'title|comment', 'rctype' => 'categorize',
+		], $this->getTestSysop()->getUser() ) );
+		$this->assertStringContainsString(
+			$restrictedTitle->getPrefixedText(), $sysopView, 'The change should be recorded'
+		);
+
+		$outputs = $this->renderChangesForAnon( $editor->getName(), [ 'hidecategorization' => 0 ] );
+		foreach ( $outputs as $name => $text ) {
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $text, $name );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedDBkey(), $text, $name );
+		}
+		$this->assertStringContainsString(
+			'[[:' . $publicTitle->getPrefixedText() . ']]',
+			json_decode( $outputs['list=recentchanges'], true )['query']['recentchanges'][0]['comment'] ?? '',
+			'The change of a readable page is kept where the page can be told'
+		);
+	}
+
+	/**
 	 * Special:NewPages shows the title of each new page and the summary of
 	 * its creation: the lines about a page the viewer cannot read must be
 	 * hidden.

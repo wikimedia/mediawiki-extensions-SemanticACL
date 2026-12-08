@@ -81,6 +81,15 @@ class SemanticACL {
 	/** How long the restrictions read from a deleted revision are cached. */
 	private const DELETED_PAGE_ACL_TTL = 86400;
 
+	/** The keys telling an entry of the API is about a change to a page. */
+	private const API_CHANGE_KEYS = [
+		'rcid' => true, 'logid' => true, 'revid' => true, 'old_revid' => true, 'timestamp' => true,
+		'comment' => true, 'parsedcomment' => true, 'logtype' => true, 'type' => true,
+	];
+
+	/** How many moves and redirects are followed from a former title. */
+	private const MAX_MOVES_FOLLOWED = 5;
+
 	/** The properties read from a deleted revision. */
 	private const ACL_PROPERTIES = [
 		'___VISIBLE', '___VISIBLE_WL_GROUP', '___VISIBLE_WL_USER',
@@ -459,6 +468,21 @@ class SemanticACL {
 			$decisions[$key] ??= static::hasPermission( $title, 'read', $user, false );
 			return $decisions[$key];
 		};
+		// For the entries about a change, see canReadChangedPage().
+		$changedDecisions = [];
+		$changedReadable = static function ( ?Title $title ) use ( $user, $readable, &$changedDecisions ) {
+			if ( !$readable( $title ) ) {
+				return false;
+			}
+			if ( !$title || $title->isExternal() || $title->getNamespace() < 0 ) {
+				return true;
+			}
+			$key = $title->getPrefixedDBkey();
+			$changedDecisions[$key] ??= static::canReadChangedPage( $title, $user );
+			return $changedDecisions[$key];
+		};
+		$exempt = $user->isAllowed( 'sacl-exempt' );
+		$pageTitles = [];
 
 		$requested = [];
 		foreach ( explode( '|', $module->getRequest()->getVal( 'titles', '' ) ) as $text ) {
@@ -469,7 +493,9 @@ class SemanticACL {
 		}
 
 		$denied = [];
-		$filter = static function ( array $node, bool $isPageSet ) use ( &$filter, &$denied, $readable, $requested ) {
+		$filter = static function ( array $node, bool $isPageSet ) use (
+			&$filter, &$denied, &$pageTitles, $readable, $changedReadable, $requested, $exempt
+		) {
 			$wasList = array_is_list( array_filter( $node, static fn ( $key ) => !ApiResult::isMetadataKey( $key ), ARRAY_FILTER_USE_KEY ) );
 			$removed = false;
 
@@ -502,9 +528,34 @@ class SemanticACL {
 					}
 				}
 
+				/* An entry about a change (list=recentchanges, list=watchlist,
+				 * list=logevents, list=usercontribs…) keeps the title the
+				 * page had then: the page may have been moved since. */
+				$isChange = !$isPageSet && (bool)array_intersect_key( $value, self::API_CHANGE_KEYS );
+				if ( $isChange && isset( $value['title'] ) && isset( $value['pageid'] ) &&
+					is_int( $value['pageid'] ) && $value['pageid'] > 0
+				) {
+					/* The page itself, wherever it is now. For a change of
+					 * category membership the title is the category, and
+					 * this the page added to it or removed from it, which
+					 * the comment names. */
+					$pageTitles[$value['pageid']] ??= Title::newFromID( $value['pageid'] );
+					$titles[] = $pageTitles[$value['pageid']];
+				} elseif ( ( $value['type'] ?? null ) === 'categorize' && !$exempt &&
+					( isset( $value['comment'] ) || isset( $value['parsedcomment'] ) )
+				) {
+					// The page the comment names cannot be told: fail closed.
+					$titles[] = Title::makeTitle( NS_SPECIAL, 'Badtitle/SemanticACL' );
+				}
+				$check = $isChange ? $changedReadable : $readable;
+
 				$unreadable = null;
 				foreach ( $titles as $title ) {
-					if ( !$readable( $title ) ) {
+					if ( $title && $title->isSpecial( 'Badtitle' ) ) {
+						$unreadable = $title;
+						break;
+					}
+					if ( !$check( $title ) ) {
 						$unreadable = $title;
 						break;
 					}
@@ -789,8 +840,15 @@ class SemanticACL {
 	 * @param array &$attribs
 	 */
 	public static function onNewPagesLineEnding( $pager, &$ret, $row, &$classes, &$attribs ) {
+		// The title the page was created at, and the one it has now.
 		$title = Title::makeTitleSafe( (int)$row->rc_namespace, $row->rc_title );
-		if ( !$title || !static::hasPermission( $title, 'read', $pager->getUser(), false ) ) {
+		$currentTitle = Title::makeTitleSafe( (int)$row->page_namespace, $row->page_title );
+		$user = $pager->getUser();
+		if (
+			!$title || !$currentTitle ||
+			!static::hasPermission( $currentTitle, 'read', $user, false ) ||
+			!static::canReadChangedPage( $title, $user )
+		) {
 			static::hideLine( $ret, $classes, $attribs );
 		}
 	}
@@ -840,6 +898,10 @@ class SemanticACL {
 	 * page is restricted, it is output. The items of Flow are left out
 	 * beforehand by onApiFeedContributions__feedItem().
 	 *
+	 * The title of an item may be a former title of the page, moved since
+	 * (see canReadChangedPage()), and the revision an item links to tells
+	 * which page it is really about.
+	 *
 	 * The item of a log entry only gives the target of the entry, while its
 	 * description may name other pages, such as the page another one was
 	 * moved to. The entry is looked up for those: by the id in the link of
@@ -859,13 +921,23 @@ class SemanticACL {
 		if ( !$title || $title->isExternal() || $title->getNamespace() < 0 ) {
 			return true;
 		}
-		if ( !static::hasPermission( $title, 'read', $user, false ) ) {
+		// The title may be the one the page had when it was changed.
+		if ( !static::canReadChangedPage( $title, $user ) ) {
 			return false;
 		}
 
 		$query = wfCgiToArray( (string)parse_url( (string)$item->getUrlUnescaped(), PHP_URL_QUERY ) );
-		if ( isset( $query['diff'] ) || isset( $query['oldid'] ) ) {
-			return true;
+		$revId = $query['diff'] ?? $query['oldid'] ?? null;
+		if ( $revId !== null ) {
+			/* An item linking to a revision: the page of that revision,
+			 * wherever it is now. For a change of category membership the
+			 * item is titled with the category, and this is the page added
+			 * to it or removed from it, which the description names. */
+			$revision = ctype_digit( (string)$revId ) && (int)$revId > 0 ?
+				MediaWikiServices::getInstance()->getRevisionLookup()->getRevisionById( (int)$revId ) : null;
+			return !$revision || static::hasPermission(
+				Title::newFromPageIdentity( $revision->getPage() ), 'read', $user, false
+			);
 		}
 
 		$dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
@@ -962,7 +1034,106 @@ class SemanticACL {
 			(int)$rc->getAttribute( 'rc_namespace' ),
 			(string)$rc->getAttribute( 'rc_title' )
 		);
-		return $title !== null && static::hasPermission( $title, 'read', $user, false );
+		if ( !$title || !static::canReadChangedPage( $title, $user ) ) {
+			return false;
+		}
+
+		/* The page itself, wherever it is now: a change keeps the title the
+		 * page had then. For a change of category membership the title is
+		 * the category, and this the page added to it or removed from it,
+		 * which the comment names. */
+		$pageId = (int)$rc->getAttribute( 'rc_cur_id' );
+		$page = $pageId > 0 ? Title::newFromID( $pageId ) : null;
+		return !$page || static::hasPermission( $page, 'read', $user, false );
+	}
+
+	/**
+	 * Whether a user can read the page a change was made to, given the title
+	 * the page had then.
+	 *
+	 * Changes, log entries and feed items keep the title a page had when
+	 * they were made. Once the page is moved, that title is a redirect, or
+	 * nothing at all, which anyone can read, while the entries still show
+	 * the summaries of the edits made to the page, or its content. From a
+	 * title that is not a page of its own any more, the page is followed
+	 * where it went: the target of the redirect, and the destination of
+	 * every move recorded from that title. The user must be able to read all
+	 * of them. This hides the changes made to a redirect to a restricted
+	 * page, which tell little anyway.
+	 *
+	 * @param Title $title
+	 * @param \MediaWiki\User\User $user
+	 * @param int $followed How many moves and redirects were followed so far.
+	 * @return bool
+	 */
+	public static function canReadChangedPage( Title $title, $user, int $followed = 0 ): bool {
+		if ( $title->isExternal() || $title->getNamespace() < 0 ) {
+			return true;
+		}
+		if ( !static::hasPermission( $title, 'read', $user, false ) ) {
+			return false;
+		}
+		if ( $followed >= self::MAX_MOVES_FOLLOWED || ( $title->exists() && !$title->isRedirect() ) ) {
+			return true;
+		}
+
+		$cacheKey = $title->getPrefixedDBkey() . '-' . $user->getId();
+		if ( $followed === 0 && isset( self::$_changedPageCache[$cacheKey] ) ) {
+			return self::$_changedPageCache[$cacheKey];
+		}
+
+		$services = MediaWikiServices::getInstance();
+		$successors = [];
+		if ( $title->exists() ) {
+			$target = $services->getRedirectLookup()->getRedirectTarget( $title );
+			if ( $target ) {
+				$successors[] = Title::newFromLinkTarget( $target );
+			}
+		}
+		$rows = \MediaWiki\Logging\DatabaseLogEntry::newSelectQueryBuilder(
+				$services->getConnectionProvider()->getReplicaDatabase()
+			)
+			->where( [
+				'log_type' => 'move',
+				'log_namespace' => $title->getNamespace(),
+				'log_title' => $title->getDBkey(),
+			] )
+			->orderBy( 'log_timestamp', 'DESC' )
+			->limit( 10 )
+			->caller( __METHOD__ )
+			->fetchResultSet();
+		foreach ( $rows as $row ) {
+			try {
+				$parameters = $services->getLogFormatterFactory()
+					->newFromEntry( \MediaWiki\Logging\DatabaseLogEntry::newFromRow( $row ) )
+					->formatParametersForApi();
+			} catch ( \Throwable $e ) {
+				$parameters = null;
+			}
+			if ( $parameters === null ) {
+				// Moved somewhere that cannot be told.
+				$successors[] = null;
+				continue;
+			}
+			foreach ( static::getLogParameterTitles( $parameters ) as $successor ) {
+				$successors[] = $successor;
+			}
+		}
+
+		$canRead = true;
+		foreach ( $successors as $successor ) {
+			if ( !$successor || ( !$successor->equals( $title ) &&
+				!static::canReadChangedPage( $successor, $user, $followed + 1 ) )
+			) {
+				$canRead = false;
+				break;
+			}
+		}
+
+		if ( $followed === 0 ) {
+			self::$_changedPageCache[$cacheKey] = $canRead;
+		}
+		return $canRead;
 	}
 
 	/**
@@ -992,7 +1163,8 @@ class SemanticACL {
 			if ( !$title ) {
 				return false;
 			}
-			if ( $title->getNamespace() >= 0 && !static::hasPermission( $title, 'read', $user, false ) ) {
+			// The target may be a former title of a page moved since.
+			if ( !static::canReadChangedPage( $title, $user ) ) {
 				return false;
 			}
 		}
@@ -1096,6 +1268,9 @@ class SemanticACL {
 
 	/** @var array Permission cache to avoid repeated expensive SMW store lookups. */
 	private static array $_permissionCache = [];
+
+	/** @var bool[] Verdicts of canReadChangedPage() for the titles followed. */
+	private static array $_changedPageCache = [];
 
 	/** @var array The last deleted revision of the pages looked up, null if none. */
 	private static array $_deletedRevisionCache = [];
@@ -1882,6 +2057,7 @@ class SemanticACL {
 	public static function resetPermissionCache(): void {
 		self::$_permissionCache = [];
 		self::$_deletedRevisionCache = [];
+		self::$_changedPageCache = [];
 	}
 
 	/**
