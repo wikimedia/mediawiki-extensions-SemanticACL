@@ -2243,11 +2243,18 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 	 * @return string The HTML of the page.
 	 */
 	private function renderSpecialPage( string $name, ?string $subPage, $viewer, array $params = [] ): string {
+		$title = SpecialPage::getTitleFor( $name, $subPage );
+		/* Also the main request: the list of changes is made from it (see
+		 * SemanticACL::onFetchChangesList()), and the Atom feed links to
+		 * itself with its URL. */
+		$request = new FauxRequest( $params );
+		$request->setRequestURL( $title->getLocalURL( $params ) );
+		$this->setRequest( $request );
 		RequestContext::getMain()->setUser( $viewer );
 		$context = new DerivativeContext( RequestContext::getMain() );
 		$context->setUser( $viewer );
-		$context->setRequest( new FauxRequest( $params ) );
-		$context->setTitle( SpecialPage::getTitleFor( $name, $subPage ) );
+		$context->setRequest( $request );
+		$context->setTitle( $title );
 		$output = new OutputPage( $context );
 		$context->setOutput( $output );
 
@@ -2656,8 +2663,6 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		$anon = $this->getAnonUser();
 		$out = [];
 		foreach ( [ 'one line per change' => 0, 'grouped' => 1 ] as $mode => $enhanced ) {
-			// The list is built from the main request, see onFetchChangesList().
-			$this->setRequest( new FauxRequest( [ 'enhanced' => $enhanced ] ) );
 			$out["Special:RecentChanges, $mode"] = $this->renderSpecialPage( 'Recentchanges', null, $anon, [
 				'enhanced' => $enhanced, 'days' => 1, 'limit' => 50,
 			] + $rcParams );
@@ -2681,9 +2686,6 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 			$anon
 		) ) );
 
-		$request = new FauxRequest( [ 'feed' => 'atom' ] );
-		$request->setRequestURL( '/index.php?title=Special:NewPages&feed=atom' );
-		$this->setRequest( $request );
 		ob_start();
 		try {
 			$this->renderSpecialPage( 'Newpages', null, $anon, [ 'feed' => 'atom' ] );
@@ -2777,6 +2779,54 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 	}
 
 	/**
+	 * The hooks of Special:Log and Special:NewPages cannot drop a line: the
+	 * line of a page the viewer cannot read is emptied and hidden with a
+	 * class, in valid HTML.
+	 */
+	public function testHiddenLinesAreEmptyAndStyled(): void {
+		[ , $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$this->addLogEntry( 'delete', 'delete', $restrictedTitle, 'Secret reason' );
+
+		$this->assertNotNull(
+			$this->getServiceContainer()->getResourceLoader()->getModule( 'ext.semanticacl.styles' ),
+			'The styles hiding the lines should be registered'
+		);
+
+		foreach ( [ 'Log', 'Newpages' ] as $name ) {
+			$html = $this->renderSpecialPage( $name, null, $this->getAnonUser() );
+
+			$this->assertStringContainsString( '<li class="sacl-hidden-line">', $html, $name );
+			$this->assertDoesNotMatchRegularExpression(
+				'!<li>\s*(</span>)?\s*</li>!', $html, "$name: visible empty line"
+			);
+			preg_match_all( '!<li class="sacl-hidden-line">(.*?)</li>!s', $html, $lines );
+			foreach ( $lines[1] as $line ) {
+				$this->assertContains( $line, [ '', '<span></span>' ], "$name: content of a hidden line" );
+			}
+		}
+	}
+
+	/**
+	 * The list of the grouped mode is the one of SemanticACL, the list of
+	 * the default mode the one of MediaWiki, both filtered.
+	 */
+	public function testChangesListFollowsRequestedMode(): void {
+		$user = $this->getTestUser()->getUser();
+		$lists = [];
+		foreach ( [ 0, 1 ] as $enhanced ) {
+			$this->setRequest( new FauxRequest( [ 'enhanced' => $enhanced ] ) );
+			RequestContext::getMain()->setUser( $user );
+			$lists[$enhanced] = \MediaWiki\RecentChanges\ChangesList::newFromContext( RequestContext::getMain() );
+		}
+
+		$this->assertSame( \MediaWiki\RecentChanges\OldChangesList::class, get_class( $lists[0] ) );
+		$this->assertSame(
+			\MediaWiki\Extension\SemanticACL\SemanticACLEnhancedChangesList::class,
+			get_class( $lists[1] )
+		);
+	}
+
+	/**
 	 * Special:NewPages shows the title of each new page and the summary of
 	 * its creation: the lines about a page the viewer cannot read must be
 	 * hidden.
@@ -2828,11 +2878,6 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
 
 		foreach ( [ 'atom', 'rss' ] as $format ) {
-			// The Atom feed links to itself with the URL of the global request.
-			$request = new FauxRequest( [ 'feed' => $format ] );
-			$request->setRequestURL( '/index.php?title=Special:NewPages&feed=' . $format );
-			$this->setRequest( $request );
-
 			ob_start();
 			try {
 				$this->renderSpecialPage( 'Newpages', null, $this->getAnonUser(), [ 'feed' => $format ] );

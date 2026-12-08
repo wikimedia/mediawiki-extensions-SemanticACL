@@ -812,7 +812,7 @@ class SemanticACL {
 	 * entry shows the title of the page, the action and its reason.
 	 *
 	 * The hook cannot drop an entry, so its content is emptied and the line
-	 * is marked hidden.
+	 * is hidden, see hideLine().
 	 *
 	 * @param \MediaWiki\Logging\LogEventsList $list
 	 * @param string &$ret The HTML of the line.
@@ -822,7 +822,8 @@ class SemanticACL {
 	 */
 	public static function onLogEventsListLineEnding( $list, &$ret, $entry, &$classes, &$attribs ) {
 		if ( !static::canReadLogEntry( $entry, $list->getUser() ) ) {
-			static::hideLine( $ret, $classes, $attribs );
+			// MediaWiki closes, after this hook, a <span> it opened before it.
+			static::hideLine( $list, $ret, $classes, $attribs, Html::openElement( 'span' ) );
 		}
 	}
 
@@ -831,7 +832,7 @@ class SemanticACL {
 	 * line shows the title of the page and the summary of its creation.
 	 *
 	 * The hook cannot drop a line, so its content is emptied and the line is
-	 * marked hidden.
+	 * hidden, see hideLine().
 	 *
 	 * @param \MediaWiki\Pager\NewPagesPager $pager
 	 * @param string &$ret The HTML of the line.
@@ -849,7 +850,7 @@ class SemanticACL {
 			!static::hasPermission( $currentTitle, 'read', $user, false ) ||
 			!static::canReadChangedPage( $title, $user )
 		) {
-			static::hideLine( $ret, $classes, $attribs );
+			static::hideLine( $pager, $ret, $classes, $attribs );
 		}
 	}
 
@@ -985,7 +986,17 @@ class SemanticACL {
 	 * @return bool False when the list is provided.
 	 */
 	public static function onFetchChangesList( $user, $skin, &$list, $groups ) {
+		/* The hook does not give the context the list is made for, only its
+		 * skin and its user. The context of the skin is that context, unless
+		 * the list is made for a context derived from another one, which
+		 * shares the skin of its parent: its request, which may ask for a
+		 * mode, and its output are then not known. If the user is not even
+		 * the same, MediaWiki is left to make the list, filtered line by
+		 * line. */
 		$context = $skin->getContext();
+		if ( !$context->getUser()->equals( $user ) ) {
+			return true;
+		}
 		$grouped = $context->getRequest()->getBool(
 			'enhanced',
 			MediaWikiServices::getInstance()->getUserOptionsLookup()->getBoolOption( $user, 'usenewrc' )
@@ -999,17 +1010,26 @@ class SemanticACL {
 	}
 
 	/**
-	 * Empty a line of a list and mark it hidden, for the hooks that cannot
-	 * drop the line.
+	 * Empty a line of a list and hide it, for the hooks that cannot drop the
+	 * line.
 	 *
+	 * The line is hidden with a class and a style module: MediaWiki only
+	 * keeps the data-mw-* attributes a hook sets, so a "hidden" attribute
+	 * would be removed, leaving an empty bullet. What is left tells how
+	 * many lines were hidden and where, to who reads the source of the page.
+	 *
+	 * @param \MediaWiki\Context\IContextSource $context The list.
 	 * @param string &$ret
 	 * @param string[] &$classes
 	 * @param array &$attribs
+	 * @param string $content What must remain of the content, see
+	 *   onLogEventsListLineEnding().
 	 */
-	protected static function hideLine( &$ret, &$classes, &$attribs ) {
-		$ret = '';
-		$classes = [];
-		$attribs = [ 'hidden' => 'hidden' ];
+	protected static function hideLine( $context, &$ret, &$classes, &$attribs, string $content = '' ) {
+		$ret = $content;
+		$classes = [ 'sacl-hidden-line' ];
+		$attribs = [];
+		$context->getOutput()->addModuleStyles( 'ext.semanticacl.styles' );
 	}
 
 	/**

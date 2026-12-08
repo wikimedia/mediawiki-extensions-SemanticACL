@@ -25,6 +25,10 @@ All notable changes to the SemanticACL extension are documented in this file.
     restricted one, such as a move of a readable page to a restricted
     title
   * Special:NewPages
+
+  The hooks of Special:Log and Special:NewPages cannot drop a line: it
+  is emptied and hidden with a style (`ext.semanticacl.styles`), so the
+  source of the page still tells how many lines were hidden
 * Fix restricted pages leaking through the RSS and Atom feeds. Each item
   of the feed of Special:NewPages (`Special:NewPages?feed=atom`) held the
   whole wikitext of the new page, and the feed of the recent changes

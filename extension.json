@@ -31,6 +31,15 @@
 		"MediaWiki\\Extension\\SemanticACL\\SemanticACLEnhancedChangesList": "includes/SemanticACLEnhancedChangesList.php"
 	},
 	"callback": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onRegistration",
+	"ResourceFileModulePaths": {
+		"localBasePath": "resources",
+		"remoteExtPath": "SemanticACL/resources"
+	},
+	"ResourceModules": {
+		"ext.semanticacl.styles": {
+			"styles": "ext.semanticacl.styles.css"
+		}
+	},
 	"config": {
 		"SemanticACLWhitelistIPs": {
 			"value": null,
