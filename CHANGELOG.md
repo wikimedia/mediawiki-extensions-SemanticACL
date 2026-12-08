@@ -2,8 +2,11 @@
 
 All notable changes to the SemanticACL extension are documented in this file.
 
-## Unreleased
+## 0.7.0 (2026-12-08)
 
+* **Requires MediaWiki 1.44 or later** (was 1.43): the classes of the
+  changes lists and of the logs the extension now relies on only have
+  their namespaced names since 1.44
 * Fix restricted pages leaking through Special:Contributions, which
   listed their title and the summary of each edit to users who cannot
   read them, including where the special page is included in another
