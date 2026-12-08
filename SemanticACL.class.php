@@ -73,6 +73,22 @@ class SemanticACL {
 	private static bool $inCascadingLookup = false;
 
 	/**
+	 * When true, the restrictions of a deleted page are being read from its
+	 * last deleted revision, see getDeletedPageAclValues().
+	 */
+	private static bool $inDeletedPageLookup = false;
+
+	/** How long the restrictions read from a deleted revision are cached. */
+	private const DELETED_PAGE_ACL_TTL = 86400;
+
+	/** The properties read from a deleted revision. */
+	private const ACL_PROPERTIES = [
+		'___VISIBLE', '___VISIBLE_WL_GROUP', '___VISIBLE_WL_USER',
+		'___EDITABLE', '___EDITABLE_WL_GROUP', '___EDITABLE_WL_USER',
+		'___CASCADE_PERMISSIONS',
+	];
+
+	/**
 	 * Initialize SMW properties.
 	 *
 	 * @param \SMW\PropertyRegistry $propertyRegistry
@@ -238,6 +254,11 @@ class SemanticACL {
 	 * @return bool|void True or no return value to continue or false to abort
 	 */
 	public static function onBeforeParserFetchTemplateRevisionRecord( $contextTitle, $title, &$skip, &$revRecord ) {
+		if ( self::$inDeletedPageLookup ) {
+			// Every template counts, see getDeletedPageAclValues().
+			return true;
+		}
+
 		$user = RequestContext::getMain()->getUser();
 		if ( static::hasPermission( $title, 'read', $user, true ) ) {
 			// User is allowed to view that template.
@@ -311,13 +332,21 @@ class SemanticACL {
 			$title = Title::newFromLinkTarget( $link );
 		}
 
+		$callback = self::$_revisionRecordCallback ?? [ Parser::class, 'statelessFetchRevisionRecord' ];
+
+		if ( self::$inDeletedPageLookup ) {
+			/* Every template counts, whoever is asking, and one deleted
+			 * since (often along with the pages that used it) is read from
+			 * its last deleted revision, see getDeletedPageAclValues(). */
+			return $callback( $link, $parser ) ?: static::getDeletedPageAsRevision( $title );
+		}
+
 		$user = RequestContext::getMain()->getUser();
 		if ( !static::hasPermission( $title, 'read', $user, true ) ) {
 			// Same as a missing page.
 			return false;
 		}
 
-		$callback = self::$_revisionRecordCallback ?? [ Parser::class, 'statelessFetchRevisionRecord' ];
 		return $callback( $link, $parser );
 	}
 
@@ -372,9 +401,8 @@ class SemanticACL {
 	 * MediaWiki leaves out the diff of such a page, but not its title and the
 	 * summary of the edit. The items are built from the rows of the special
 	 * page without any hook, so they are filtered here, on their title, which
-	 * is the page of the change. A log entry is an item about its target:
-	 * the page a readable page was moved to still shows in the description of
-	 * the item.
+	 * is the page of the change, and for a log entry on the pages the entry
+	 * names (see canReadFeedItem()).
 	 *
 	 * The classes printing the feeds (see onRegistration()) leave these
 	 * items out too; this filter does not depend on the wiki leaving those
@@ -394,8 +422,7 @@ class SemanticACL {
 
 		$user = $module->getUser();
 		$kept = array_values( array_filter( $items, static function ( $item ) use ( $user ) {
-			$title = $item instanceof \MediaWiki\Feed\FeedItem ? Title::newFromText( (string)$item->title ) : null;
-			return $title && ( $title->getNamespace() < 0 || static::hasPermission( $title, 'read', $user, false ) );
+			return $item instanceof \MediaWiki\Feed\FeedItem && static::canReadFeedItem( $item, $user );
 		} ) );
 
 		if ( count( $kept ) !== count( $items ) ) {
@@ -461,6 +488,18 @@ class SemanticACL {
 					// Redirects and title normalizations.
 					$titles[] = Title::newFromText( $value['from'] );
 					$titles[] = Title::newFromText( $value['to'] );
+				}
+				// The other pages a log entry names, such as the page another
+				// one was moved to: "params" in list=logevents, "logparams" in
+				// list=recentchanges and list=watchlist.
+				foreach ( [ 'params', 'logparams' ] as $parametersKey ) {
+					if ( isset( $value[$parametersKey] ) && is_array( $value[$parametersKey] ) ) {
+						foreach ( static::getLogParameterTitles( $value[$parametersKey] ) as $title ) {
+							if ( $title ) {
+								$titles[] = $title;
+							}
+						}
+					}
 				}
 
 				$unreadable = null;
@@ -683,11 +722,12 @@ class SemanticACL {
 	 * by page" preference) the changes to pages the user cannot read: the
 	 * line of a change within a group of changes.
 	 *
-	 * A group whose lines were all dropped is not shown at all. Its header
-	 * shows the title of the page, the same for all its lines, except for
-	 * log entries, grouped by type of log: the header of such a group lists
-	 * the users who made the hidden entries along with the others, but no
-	 * title or summary.
+	 * SemanticACLEnhancedChangesList (see onFetchChangesList()) keeps these
+	 * changes out of the list before they are grouped; this hook remains for
+	 * a list of the grouped mode provided by another extension. A group
+	 * whose lines were all dropped here is not shown at all, but the header
+	 * of a group of log entries, grouped by type of log whatever their page,
+	 * still lists the users who made the dropped entries.
 	 *
 	 * @param \MediaWiki\RecentChanges\EnhancedChangesList $changesList
 	 * @param array &$data
@@ -791,8 +831,7 @@ class SemanticACL {
 	}
 
 	/**
-	 * Whether the current user can read the page an item of a feed is about,
-	 * given by the title of the item.
+	 * Whether a user can read the pages an item of a feed is about.
 	 *
 	 * The items built by MediaWiki (new pages, recent changes, watchlist,
 	 * contributions, history) are titled with the page they are about. An
@@ -801,15 +840,90 @@ class SemanticACL {
 	 * page is restricted, it is output. The items of Flow are left out
 	 * beforehand by onApiFeedContributions__feedItem().
 	 *
+	 * The item of a log entry only gives the target of the entry, while its
+	 * description may name other pages, such as the page another one was
+	 * moved to. The entry is looked up for those: by the id in the link of
+	 * the item (feed of the watchlist), or else, for an item not linking to
+	 * a revision (feed of the recent changes), by its target and time. Two
+	 * entries made in the same second on the same page cannot be told
+	 * apart: if one of them names a page the user cannot read, both are
+	 * left out.
+	 *
 	 * @param \MediaWiki\Feed\FeedItem $item
+	 * @param \MediaWiki\User\User|null $user The current user by default.
 	 * @return bool
 	 */
-	public static function canReadFeedItem( $item ): bool {
+	public static function canReadFeedItem( $item, $user = null ): bool {
+		$user ??= RequestContext::getMain()->getUser();
 		$title = Title::newFromText( (string)$item->title );
 		if ( !$title || $title->isExternal() || $title->getNamespace() < 0 ) {
 			return true;
 		}
-		return static::hasPermission( $title, 'read', RequestContext::getMain()->getUser(), false );
+		if ( !static::hasPermission( $title, 'read', $user, false ) ) {
+			return false;
+		}
+
+		$query = wfCgiToArray( (string)parse_url( (string)$item->getUrlUnescaped(), PHP_URL_QUERY ) );
+		if ( isset( $query['diff'] ) || isset( $query['oldid'] ) ) {
+			return true;
+		}
+
+		$dbr = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
+		$queryBuilder = \MediaWiki\Logging\DatabaseLogEntry::newSelectQueryBuilder( $dbr );
+		if ( isset( $query['logid'] ) && ctype_digit( (string)$query['logid'] ) ) {
+			$queryBuilder->where( [ 'log_id' => (int)$query['logid'] ] );
+		} elseif ( $item->date ) {
+			$queryBuilder->where( [
+				'log_namespace' => $title->getNamespace(),
+				'log_title' => $title->getDBkey(),
+				'log_timestamp' => $dbr->timestamp( $item->date ),
+			] );
+		} else {
+			return true;
+		}
+
+		foreach ( $queryBuilder->caller( __METHOD__ )->fetchResultSet() as $row ) {
+			if ( !static::canReadLogEntry( \MediaWiki\Logging\DatabaseLogEntry::newFromRow( $row ), $user ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Provide the list of the grouped mode of Special:RecentChanges,
+	 * Special:Watchlist and Special:RecentChangesLinked (the "Group changes by
+	 * page" preference), SemanticACLEnhancedChangesList, which keeps the
+	 * changes to pages the user cannot read out of the list before they are
+	 * grouped.
+	 *
+	 * The hooks on the lines of that mode (see
+	 * onEnhancedChangesListModifyLineData()) drop a line once its group is
+	 * built: the header of a group of log entries, grouped by type of log
+	 * whatever their page, would still list the users who made the dropped
+	 * entries. The default mode (one line per change) is left to MediaWiki,
+	 * its hook dropping a line entirely.
+	 *
+	 * The choice of the mode is the one ChangesList::newFromContext() makes.
+	 *
+	 * @param \MediaWiki\User\User $user
+	 * @param \MediaWiki\Skin\Skin $skin
+	 * @param \MediaWiki\RecentChanges\ChangesList|null &$list
+	 * @param \MediaWiki\RecentChanges\ChangesListFilterGroupContainer|array $groups
+	 * @return bool False when the list is provided.
+	 */
+	public static function onFetchChangesList( $user, $skin, &$list, $groups ) {
+		$context = $skin->getContext();
+		$grouped = $context->getRequest()->getBool(
+			'enhanced',
+			MediaWikiServices::getInstance()->getUserOptionsLookup()->getBoolOption( $user, 'usenewrc' )
+		);
+		if ( !$grouped ) {
+			return true;
+		}
+
+		$list = new SemanticACLEnhancedChangesList( $context, $groups );
+		return false;
 	}
 
 	/**
@@ -834,7 +948,7 @@ class SemanticACL {
 	 * @param \MediaWiki\User\User $user
 	 * @return bool
 	 */
-	protected static function canReadRecentChange( $rc, $user ): bool {
+	public static function canReadRecentChange( $rc, $user ): bool {
 		if ( $rc->getAttribute( 'rc_source' ) === \MediaWiki\RecentChanges\RecentChange::SRC_LOG ) {
 			try {
 				$entry = \MediaWiki\Logging\DatabaseLogEntry::newFromRow( $rc->getAttributes() );
@@ -853,22 +967,25 @@ class SemanticACL {
 
 	/**
 	 * Whether a user can read the pages a log entry is about: its target,
-	 * and the page it was moved or merged to, whose title the entry shows
-	 * too (after a move, the old title is a redirect anyone can read).
+	 * and every page its parameters name, which the entry shows too, such as
+	 * the page another one was moved or merged to (after a move, the old
+	 * title is a redirect anyone can read).
 	 *
 	 * @param \MediaWiki\Logging\LogEntry $entry
 	 * @param \MediaWiki\User\User $user
 	 * @return bool
 	 */
-	protected static function canReadLogEntry( $entry, $user ): bool {
+	public static function canReadLogEntry( $entry, $user ): bool {
 		$titles = [ Title::newFromLinkTarget( $entry->getTarget() ) ];
-		$parameters = $entry->getParameters();
-		if ( in_array( $entry->getType(), [ 'move', 'merge' ], true ) ) {
-			foreach ( [ '4::target', '4::dest' ] as $key ) {
-				if ( isset( $parameters[$key] ) && is_string( $parameters[$key] ) ) {
-					$titles[] = Title::newFromText( $parameters[$key] );
-				}
-			}
+		try {
+			// The formatter knows which parameters are titles, as the API does.
+			$parameters = MediaWikiServices::getInstance()->getLogFormatterFactory()
+				->newFromEntry( $entry )->formatParametersForApi();
+		} catch ( \Throwable $e ) {
+			return false;
+		}
+		foreach ( static::getLogParameterTitles( $parameters ) as $title ) {
+			$titles[] = $title;
 		}
 
 		foreach ( $titles as $title ) {
@@ -880,6 +997,27 @@ class SemanticACL {
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * The pages named by the parameters of a log entry, as formatted for the
+	 * API (LogFormatter::formatParametersForApi()), where a title parameter
+	 * "name" is output as "name_ns" and "name_title".
+	 *
+	 * @param array $parameters
+	 * @return (Title|null)[] Null for a title that is not valid.
+	 */
+	protected static function getLogParameterTitles( array $parameters ): array {
+		$titles = [];
+		foreach ( $parameters as $key => $value ) {
+			if (
+				is_string( $key ) && str_ends_with( $key, '_title' ) && is_string( $value ) &&
+				array_key_exists( substr( $key, 0, -strlen( '_title' ) ) . '_ns', $parameters )
+			) {
+				$titles[] = Title::newFromText( $value );
+			}
+		}
+		return $titles;
 	}
 
 	/**
@@ -959,6 +1097,9 @@ class SemanticACL {
 	/** @var array Permission cache to avoid repeated expensive SMW store lookups. */
 	private static array $_permissionCache = [];
 
+	/** @var array The last deleted revision of the pages looked up, null if none. */
+	private static array $_deletedRevisionCache = [];
+
 	/**
 	 * Render callback to get a private link.
 	 *
@@ -1012,6 +1153,14 @@ class SemanticACL {
 
 		$isTalkPageWithOwnAcl = false;
 
+		/* A deleted page keeps its read restrictions, read from its last
+		 * deleted revision (see getSemanticData()), for the callers deciding
+		 * whether to show something about the page, such as its log entries:
+		 * those manage caching themselves. During a parse there is nothing
+		 * of a deleted page to render, and it can be created again by anyone
+		 * allowed to create pages. */
+		$useDeleted = !$disableCaching && ( $action === 'read' || $action === 'raw' );
+
 		if ( $title->isTalkPage() ) {
 			// Talk pages can define their own ACL annotations. If the talk
 			// namespace supports semantic links and the talk page has any
@@ -1023,8 +1172,7 @@ class SemanticACL {
 				isset( $smwgNamespacesWithSemanticLinks[$talkNs] ) &&
 				$smwgNamespacesWithSemanticLinks[$talkNs]
 			) {
-				$talkSubject = DIWikiPage::newFromTitle( $title );
-				$talkStore = StoreFactory::getStore()->getSemanticData( $talkSubject );
+				$talkStore = static::getSemanticData( $title, $useDeleted );
 				$hasVisible = (bool)static::getAclValues( $talkStore, '___VISIBLE' );
 				$hasEditable = (bool)static::getAclValues( $talkStore, '___EDITABLE' );
 				$isTalkPageWithOwnAcl = $hasVisible || $hasEditable;
@@ -1082,9 +1230,7 @@ class SemanticACL {
 				// Visibility depends on the view-non-categorized-media right.
 				static::disableCaching();
 			} else {
-				$semanticData = StoreFactory::getStore()->getSemanticData(
-					DIWikiPage::newFromTitle( $title )
-				);
+				$semanticData = static::getSemanticData( $title, $useDeleted );
 
 				$aclValues = static::getAclValues( $semanticData, $prefix );
 
@@ -1136,15 +1282,16 @@ class SemanticACL {
 		}
 
 		// Return the permission if it was computed before.
-		$cacheKey = $title->getFullText() . '-' . $action . '-' . $user->getId();
+		$cacheKey = $title->getFullText() . '-' . $action . '-' . $user->getId() . ( $useDeleted ? '-deleted' : '' );
 		if ( isset( self::$_permissionCache[$cacheKey] ) ) {
 			return self::$_permissionCache[$cacheKey];
 		}
 
 		// Fetch semantic data only after the cheap checks above.
-		$subject = DIWikiPage::newFromTitle( $title );
-		$store = StoreFactory::getStore()->getSemanticData( $subject );
+		$store = static::getSemanticData( $title, $useDeleted );
 		$aclTypes = static::getAclValues( $store, $prefix );
+		// A live subpage is not restricted by a parent deleted since.
+		$useDeleted = $useDeleted && !$title->exists();
 
 		$hasPermission = true;
 
@@ -1244,6 +1391,10 @@ class SemanticACL {
 					$parser->startExternalParse(
 						$title, $parserOpts, \Parser::OT_PREPROCESS
 					);
+					if ( !$title->exists() ) {
+						// A deleted page, which no link can show.
+						break;
+					}
 					$revision = Article::newFromTitle( $title, RequestContext::getMain() )
 						->getPage()->getRevisionRecord();
 					if ( !$revision ) {
@@ -1365,7 +1516,7 @@ class SemanticACL {
 			do {
 				$parent = $parent->getBaseTitle();
 
-				if ( !$parent->exists() ) {
+				if ( !$parent->exists() && !( $useDeleted && static::getLastDeletedRevision( $parent ) ) ) {
 					if ( !$parent->isSubPage() ) {
 						break;
 					}
@@ -1374,8 +1525,7 @@ class SemanticACL {
 				}
 
 				// Check if cascading is enabled for the parent page.
-				$subject = DIWikiPage::newFromTitle( $parent );
-				$store = StoreFactory::getStore()->getSemanticData( $subject );
+				$store = static::getSemanticData( $parent, $useDeleted );
 				$cascade = $store->getPropertyValues(
 					new DIProperty( '___CASCADE_PERMISSIONS' )
 				);
@@ -1402,6 +1552,182 @@ class SemanticACL {
 		self::$_permissionCache[$cacheKey] = $hasPermission;
 
 		return $hasPermission;
+	}
+
+	/**
+	 * Get the semantic data of a page, where its restrictions are.
+	 *
+	 * The data of a page is removed from the store when the page is deleted,
+	 * while the log entries about it remain, with its title and the reasons
+	 * of what was done to it. For a page that does not exist, the
+	 * restrictions can be read from its last deleted revision instead.
+	 *
+	 * @param Title $title
+	 * @param bool $useDeleted Read the restrictions of a page that does not
+	 *   exist from its last deleted revision.
+	 * @return \SMW\SemanticData
+	 */
+	protected static function getSemanticData( Title $title, bool $useDeleted = false ) {
+		$subject = DIWikiPage::newFromTitle( $title );
+		if ( !$useDeleted || $title->exists() ) {
+			return StoreFactory::getStore()->getSemanticData( $subject );
+		}
+
+		$semanticData = new \SMW\SemanticData( $subject );
+		foreach ( static::getDeletedPageAclValues( $title ) as $property => $values ) {
+			foreach ( $values as $value ) {
+				$semanticData->addPropertyObjectValue(
+					new DIProperty( $property ),
+					is_bool( $value ) ? new \SMWDIBoolean( $value ) : new Blob( $value )
+				);
+			}
+		}
+		return $semanticData;
+	}
+
+	/**
+	 * Get the last deleted revision of a page.
+	 *
+	 * @param Title $title
+	 * @return \MediaWiki\Revision\RevisionRecord|null Null if the page has none.
+	 */
+	protected static function getLastDeletedRevision( Title $title ) {
+		if ( !$title->canExist() ) {
+			return null;
+		}
+
+		$key = $title->getPrefixedDBkey();
+		if ( !array_key_exists( $key, self::$_deletedRevisionCache ) ) {
+			$lookup = MediaWikiServices::getInstance()->getArchivedRevisionLookup();
+			$revId = $lookup->getLastRevisionId( $title );
+			self::$_deletedRevisionCache[$key] = $revId ?
+				$lookup->getArchivedRevisionRecord( $title, (int)$revId ) : null;
+		}
+		return self::$_deletedRevisionCache[$key];
+	}
+
+	/**
+	 * Get the content of the last deleted revision of a page as a revision
+	 * the parser can transclude.
+	 *
+	 * The content of a deleted revision is only given out to users allowed
+	 * to read deleted text, which the parser, parsing for everyone, is not.
+	 *
+	 * @param Title $title
+	 * @return MutableRevisionRecord|false False if the page has no deleted
+	 *   revision that can be read.
+	 */
+	protected static function getDeletedPageAsRevision( Title $title ) {
+		$deleted = static::getLastDeletedRevision( $title );
+		try {
+			$content = $deleted ?
+				$deleted->getContent( SlotRecord::MAIN, \MediaWiki\Revision\RevisionRecord::RAW ) : null;
+		} catch ( \Throwable $e ) {
+			$content = null;
+		}
+		if ( !$content ) {
+			return false;
+		}
+
+		$revision = new MutableRevisionRecord( $title );
+		$revision->setContent( SlotRecord::MAIN, $content );
+		return $revision;
+	}
+
+	/**
+	 * Read the restrictions of a deleted page from its last deleted revision.
+	 *
+	 * The revision is parsed the way it would be if the page was saved
+	 * again, and the annotations Semantic MediaWiki collects are read from
+	 * the result. The restrictions set by a template the page uses are thus
+	 * found as well, which is how they are set on most wikis. Templates are
+	 * used as they are now. For this parse:
+	 *  - every template is expanded, whoever is asking: the output is
+	 *    discarded, and a template the current user cannot read may be the
+	 *    one restricting the page;
+	 *  - a template deleted since, often along with the pages that used
+	 *    it, is read from its own last deleted revision.
+	 * See onBeforeParserFetchTemplateRevisionRecord() and
+	 * fetchCurrentRevisionRecord().
+	 *
+	 * A revision holding neither a template nor an annotation ("{{" or "::")
+	 * cannot restrict anything and is not parsed. The result is cached, as
+	 * a list of log entries may name many deleted pages. If the revision
+	 * cannot be read or parsed, the page is taken to be restricted to
+	 * everyone but sacl-exempt users.
+	 *
+	 * @param Title $title A page that does not exist.
+	 * @return array[] The values of each ACL property set: strings, or
+	 *   booleans for the cascading of permissions.
+	 */
+	protected static function getDeletedPageAclValues( Title $title ): array {
+		$revision = static::getLastDeletedRevision( $title );
+		if ( !$revision ) {
+			// Never existed, or its revisions were removed for good.
+			return [];
+		}
+
+		$cache = MediaWikiServices::getInstance()->getMainWANObjectCache();
+		return $cache->getWithSetCallback(
+			$cache->makeKey( 'semanticacl-deleted-page-acl', 'v1', $revision->getId() ),
+			self::DELETED_PAGE_ACL_TTL,
+			static function () use ( $title, $revision ) {
+				// Unknown to getAclValues(): denies access.
+				$unreadable = [ '___VISIBLE' => [ 'unreadable deleted revision' ] ];
+
+				try {
+					$content = $revision->getContent( SlotRecord::MAIN, \MediaWiki\Revision\RevisionRecord::RAW );
+				} catch ( \Throwable $e ) {
+					$content = null;
+				}
+				if ( !$content ) {
+					return $unreadable;
+				}
+				if ( !( $content instanceof WikitextContent ) ) {
+					// Annotations are only made in wikitext.
+					return [];
+				}
+				$text = $content->getText();
+				if ( !str_contains( $text, '{{' ) && !str_contains( $text, '::' ) ) {
+					return [];
+				}
+
+				$outerKeys = self::$_keys;
+				$wasInLookup = self::$inDeletedPageLookup;
+				self::$inDeletedPageLookup = true;
+				try {
+					// A parser of its own: this may run during another parse.
+					$services = MediaWikiServices::getInstance();
+					$output = $services->getParserFactory()->create()->parse(
+						$text,
+						$title,
+						\ParserOptions::newFromAnon(),
+						true,
+						true,
+						$revision->getId()
+					);
+					$semanticData = \SMW\Services\ServicesFactory::getInstance()
+						->newParserData( $title, $output )->getSemanticData();
+				} catch ( \Throwable $e ) {
+					wfDebugLog( 'SemanticACL', 'Could not parse the last deleted revision of ' .
+						$title->getPrefixedText() . ': ' . $e->getMessage() );
+					return $unreadable;
+				} finally {
+					self::$inDeletedPageLookup = $wasInLookup;
+					// The private link function may have run.
+					self::$_keys = $outerKeys;
+				}
+
+				$values = [];
+				foreach ( self::ACL_PROPERTIES as $property ) {
+					foreach ( $semanticData->getPropertyValues( new DIProperty( $property ) ) as $value ) {
+						$values[$property][] = $value instanceof \SMWDIBoolean ?
+							$value->getBoolean() : $value->getString();
+					}
+				}
+				return $values;
+			}
+		);
 	}
 
 	/**
@@ -1555,6 +1881,7 @@ class SemanticACL {
 	 */
 	public static function resetPermissionCache(): void {
 		self::$_permissionCache = [];
+		self::$_deletedRevisionCache = [];
 	}
 
 	/**

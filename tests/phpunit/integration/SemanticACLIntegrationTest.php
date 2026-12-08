@@ -2400,12 +2400,13 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 	 * @param Title $target
 	 * @param string $comment
 	 * @param array $parameters
+	 * @param \MediaWiki\User\UserIdentity|null $performer A sysop by default.
 	 */
 	private function addLogEntry(
-		string $type, string $subtype, Title $target, string $comment, array $parameters = []
+		string $type, string $subtype, Title $target, string $comment, array $parameters = [], $performer = null
 	): void {
 		$entry = new \MediaWiki\Logging\ManualLogEntry( $type, $subtype );
-		$entry->setPerformer( $this->getTestSysop()->getUser() );
+		$entry->setPerformer( $performer ?? $this->getTestSysop()->getUser() );
 		$entry->setTarget( $target );
 		$entry->setComment( $comment );
 		$entry->setParameters( $parameters );
@@ -2443,6 +2444,204 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 			$this->assertStringNotContainsString( 'Secret move', $html, $page );
 			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html, $page );
 		}
+	}
+
+	/**
+	 * In the grouped mode of Special:RecentChanges, log entries are grouped
+	 * by type of log whatever their page, under a header listing the users
+	 * who made them: the user who made an entry about a page the viewer
+	 * cannot read must not be listed.
+	 */
+	public function testGroupedLogHeaderOmitsUsersOfHiddenEntries(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$publicPerformer = $this->getMutableTestUser()->getUser();
+		$secretPerformer = $this->getMutableTestUser()->getUser();
+		// Two entries of the same type, so they are shown as a group.
+		$this->addLogEntry( 'delete', 'delete', $publicTitle, 'Public reason', [], $publicPerformer );
+		$this->addLogEntry( 'delete', 'delete', $publicTitle, 'Public reason 2', [], $publicPerformer );
+		$this->addLogEntry( 'delete', 'delete', $restrictedTitle, 'Secret reason', [], $secretPerformer );
+
+		$html = $this->renderSpecialPage( 'Recentchanges', null, $this->getAnonUser(), [
+			'enhanced' => 1, 'days' => 1, 'limit' => 50,
+		] );
+
+		$this->assertStringContainsString( 'Public reason', $html );
+		$this->assertStringContainsString( $publicPerformer->getName(), $html );
+		$this->assertStringNotContainsString( $secretPerformer->getName(), $html );
+	}
+
+	/**
+	 * A log entry about a readable page may name a restricted one: a page
+	 * moved to a restricted title leaves a redirect anyone can read at its
+	 * old title. Such an entry must be left out of the feed of the recent
+	 * changes and of the lists of the API, which show the new title.
+	 */
+	public function testMoveToRestrictedTitleOmittedFromFeedsAndApi(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		// On another page: the feed cannot tell apart two entries made in the
+		// same second on the same page, and would leave both out.
+		$otherTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Other' );
+		$this->createPage( $otherTitle, '[[Visible to::public]] Public content.' );
+		$this->addLogEntry( 'delete', 'delete', $otherTitle, 'Public reason' );
+		$this->addLogEntry( 'move', 'move', $publicTitle, 'Secret move', [
+			'4::target' => $restrictedTitle->getPrefixedText(),
+			'5::noredir' => '0',
+		] );
+		$anon = $this->getAnonUser();
+
+		$items = $this->runApiFeedRequest(
+			[ 'action' => 'feedrecentchanges', 'days' => 1, 'limit' => 50 ],
+			$anon
+		);
+		$feed = json_encode( array_map( 'get_object_vars', $items ) );
+		$this->assertStringContainsString( 'Public reason', $feed );
+		$this->assertStringNotContainsString( 'Secret move', $feed, 'feed of the recent changes' );
+
+		$lists = [
+			'list=logevents' => [ 'list' => 'logevents', 'leprop' => 'title|type|details|comment' ],
+			'list=recentchanges' => [ 'list' => 'recentchanges', 'rcprop' => 'title|loginfo|comment' ],
+		];
+		foreach ( $lists as $name => $params ) {
+			$data = $this->runApiRequest( [ 'action' => 'query' ] + $params, $anon );
+			$json = json_encode( $data );
+			$this->assertStringContainsString( 'Public reason', $json, $name );
+			$this->assertStringNotContainsString( 'Secret move', $json, $name );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $json, $name );
+		}
+	}
+
+	/**
+	 * Delete a page as a sysop.
+	 *
+	 * @param Title $title
+	 * @param string $reason
+	 */
+	private function deleteTestPage( Title $title, string $reason ): void {
+		$page = $this->getServiceContainer()->getWikiPageFactory()->newFromTitle( $title );
+		$status = $this->getServiceContainer()->getDeletePageFactory()
+			->newDeletePage( $page, $this->getTestSysop()->getUser() )
+			->deleteUnsafe( $reason );
+		$this->assertTrue( $status->isOK(), 'The page should be deleted' );
+		SMWCallableUpdate::releasePendingUpdates();
+		DeferredUpdates::doUpdates();
+		TestableSemanticACL::resetPermissionCache();
+	}
+
+	/**
+	 * Whether the anonymous user can see things about a title: checked the
+	 * way the lists of changes do.
+	 */
+	private function anonCanSee( Title $title ): bool {
+		TestableSemanticACL::resetPermissionCache();
+		return TestableSemanticACL::checkPermission( $title, 'read', $this->getAnonUser(), false );
+	}
+
+	/**
+	 * The restrictions of a page are removed from the store when the page is
+	 * deleted, while the log entries about it remain, with its title and the
+	 * reason of its deletion: they must stay hidden, the restrictions being
+	 * read from the last deleted revision of the page.
+	 */
+	public function testDeletedRestrictedPageStaysHidden(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$this->deleteTestPage( $publicTitle, 'Public reason' );
+		$this->deleteTestPage( $restrictedTitle, 'Secret reason' );
+		$anon = $this->getAnonUser();
+
+		$this->assertTrue( $this->anonCanSee( $publicTitle ) );
+		$this->assertFalse( $this->anonCanSee( $restrictedTitle ) );
+		$this->assertTrue(
+			TestableSemanticACL::checkPermission( $restrictedTitle, 'read', $this->getTestUser()->getUser(), false ),
+			'A user who could read the page still sees things about it'
+		);
+
+		$pages = [
+			'Special:Log' => $this->renderSpecialPage( 'Log', null, $anon ),
+			'Special:RecentChanges' => $this->renderSpecialPage( 'Recentchanges', null, $anon, [
+				'days' => 1, 'limit' => 50,
+			] ),
+			'list=logevents' => json_encode( $this->runApiRequest( [
+				'action' => 'query', 'list' => 'logevents', 'leprop' => 'title|type|comment',
+			], $anon ) ),
+			'feed of the recent changes' => json_encode( array_map( 'get_object_vars', $this->runApiFeedRequest(
+				[ 'action' => 'feedrecentchanges', 'days' => 1, 'limit' => 50 ],
+				$anon
+			) ) ),
+		];
+		foreach ( $pages as $page => $html ) {
+			$this->assertStringContainsString( 'Public reason', $html, $page );
+			$this->assertStringNotContainsString( 'Secret reason', $html, $page );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html, $page );
+		}
+	}
+
+	/**
+	 * Restrictions are mostly set through templates: those of a deleted page
+	 * must be found when a template it used sets them, including a template
+	 * anonymous users cannot read, and one deleted since.
+	 */
+	public function testDeletedPageRestrictedByTemplateStaysHidden(): void {
+		$prefix = 'SemanticACLTest_' . __FUNCTION__;
+		$template = Title::newFromText( $prefix . '_Protection', NS_TEMPLATE );
+		$restrictedTemplate = Title::newFromText( $prefix . '_RestrictedProtection', NS_TEMPLATE );
+		$deletedTemplate = Title::newFromText( $prefix . '_DeletedProtection', NS_TEMPLATE );
+		$this->createPage( $template, '<includeonly>[[Visible to::{{{1|users}}}]]</includeonly>' );
+		$this->createPage( $restrictedTemplate,
+			'<includeonly>[[Visible to::users]]</includeonly><noinclude>[[Visible to::users]]</noinclude>' );
+		$this->createPage( $deletedTemplate, '<includeonly>[[Visible to::users]]</includeonly>' );
+
+		$titles = [];
+		foreach ( [
+			'Template' => '{{' . $template->getText() . '}} Members only.',
+			'TemplateParameter' => '{{' . $template->getText() . '|users}} Members only.',
+			'RestrictedTemplate' => '{{' . $restrictedTemplate->getText() . '}} Members only.',
+			'DeletedTemplate' => '{{' . $deletedTemplate->getText() . '}} Members only.',
+			'Set' => '{{#set:Visible to=users}} Members only.',
+			'PublicTemplate' => '{{' . $template->getText() . '|public}} Public content.',
+			'Plain' => 'Public content.',
+		] as $name => $wikitext ) {
+			$titles[$name] = Title::newFromText( $prefix . '_' . $name );
+			$this->createPage( $titles[$name], $wikitext );
+		}
+		$this->assertFalse( $this->anonCanSee( $titles['DeletedTemplate'] ), 'Restricted before the deletions' );
+
+		foreach ( $titles as $title ) {
+			$this->deleteTestPage( $title, 'Reason' );
+		}
+		$this->deleteTestPage( $deletedTemplate, 'Reason' );
+
+		foreach ( [ 'Template', 'TemplateParameter', 'RestrictedTemplate', 'DeletedTemplate', 'Set' ] as $name ) {
+			$this->assertFalse( $this->anonCanSee( $titles[$name] ), $name );
+		}
+		foreach ( [ 'PublicTemplate', 'Plain' ] as $name ) {
+			$this->assertTrue( $this->anonCanSee( $titles[$name] ), $name );
+		}
+	}
+
+	/**
+	 * The subpages of a page cascading its permissions stay hidden once the
+	 * whole tree is deleted, but a deleted parent does not restrict a
+	 * subpage that still exists. A deleted title can be created again.
+	 */
+	public function testDeletedCascadingParent(): void {
+		$parent = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$deletedChild = Title::newFromText( $parent->getText() . '/Deleted' );
+		$liveChild = Title::newFromText( $parent->getText() . '/Live' );
+		$this->createPage( $parent, '[[Visible to::users]] [[Cascade permissions to subpages::true]]' );
+		$this->createPage( $deletedChild, 'Members only.' );
+		$this->createPage( $liveChild, 'Was members only.' );
+		$this->assertFalse( $this->anonCanSee( $deletedChild ), 'Restricted before the deletions' );
+
+		$this->deleteTestPage( $deletedChild, 'Reason' );
+		$this->deleteTestPage( $parent, 'Reason' );
+
+		$this->assertFalse( $this->anonCanSee( $parent ) );
+		$this->assertFalse( $this->anonCanSee( $deletedChild ) );
+		$this->assertTrue( $this->anonCanSee( $liveChild ) );
+
+		$result = true;
+		TestableSemanticACL::onGetUserPermissionsErrors( $parent, $this->getAnonUser(), 'edit', $result );
+		$this->assertTrue( $result, 'A deleted title can be created again' );
 	}
 
 	/**

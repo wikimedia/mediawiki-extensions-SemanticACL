@@ -27,7 +27,8 @@
 	"AutoloadClasses": {
 		"MediaWiki\\Extension\\SemanticACL\\SemanticACL": "SemanticACL.class.php",
 		"MediaWiki\\Extension\\SemanticACL\\SemanticACLAtomFeed": "includes/SemanticACLAtomFeed.php",
-		"MediaWiki\\Extension\\SemanticACL\\SemanticACLRSSFeed": "includes/SemanticACLRSSFeed.php"
+		"MediaWiki\\Extension\\SemanticACL\\SemanticACLRSSFeed": "includes/SemanticACLRSSFeed.php",
+		"MediaWiki\\Extension\\SemanticACL\\SemanticACLEnhancedChangesList": "includes/SemanticACLEnhancedChangesList.php"
 	},
 	"callback": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onRegistration",
 	"config": {
@@ -57,6 +58,7 @@
 		"OldChangesListRecentChangesLine": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onOldChangesListRecentChangesLine",
 		"EnhancedChangesListModifyLineData": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onEnhancedChangesListModifyLineData",
 		"EnhancedChangesListModifyBlockLineData": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onEnhancedChangesListModifyBlockLineData",
+		"FetchChangesList": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onFetchChangesList",
 		"LogEventsListLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onLogEventsListLineEnding",
 		"NewPagesLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onNewPagesLineEnding",
 		"ApiCheckCanExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiCheckCanExecute",

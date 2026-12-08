@@ -18,9 +18,11 @@ All notable changes to the SemanticACL extension are documented in this file.
   each log entry:
   * Special:RecentChanges, Special:Watchlist and
     Special:RecentChangesLinked, in both display modes (one line per
-    change and grouped by page). In grouped mode, the header of a group of
-    log entries still counts the users who made the hidden entries
-  * Special:Log, including a move of a readable page to a restricted
+    change and grouped by page). In grouped mode, the changes are left
+    out before they are grouped, so the header of a group of log entries
+    does not list the users who made the hidden ones
+  * Special:Log, including an entry about a readable page naming a
+    restricted one, such as a move of a readable page to a restricted
     title
   * Special:NewPages
 * Fix restricted pages leaking through the RSS and Atom feeds. Each item
@@ -32,9 +34,30 @@ All notable changes to the SemanticACL extension are documented in this file.
   the classes printing them (`$wgFeedClasses`) with ones leaving out the
   items about pages the reader cannot read. This covers every feed of the
   wiki. A class set by the wiki or by another extension is left alone,
-  and the feeds it prints are then not filtered. A log entry of a feed is
-  about its target only: a move of a readable page to a restricted title
-  still shows the new title in the description of the item
+  and the feeds it prints are then not filtered
+* Fix log entries about a readable page naming a restricted one, such as
+  a move of a readable page to a restricted title, showing that title in
+  the feeds and in `list=logevents`, `list=recentchanges` and
+  `list=watchlist` of the API
+
+* Fix deleted pages losing their restrictions: the semantic data of a
+  page is removed when the page is deleted, so the log entries about a
+  restricted page (its creation, moves, deletion…), with its title and
+  the reasons given, became visible to everyone. The read restrictions of
+  a page that does not exist are now read from its last deleted revision
+  wherever something about a page is listed (lists of changes, logs, API,
+  feeds):
+  * the revision is parsed, so restrictions set by a template the page
+    used are found, including a template the reader cannot read and a
+    template deleted since (read from its own last deleted revision);
+    templates are used as they are now
+  * the subpages of a deleted page cascading its permissions stay
+    restricted if deleted too; a subpage that still exists is not
+    restricted by a deleted parent
+  * users who could read the page still see its entries
+  * a deleted title can be created again by anyone allowed to create
+    pages; the page then follows its own restrictions
+  * the result is cached for a day per deleted revision
 
 ## 0.6.0 (2026-12-01)
 
