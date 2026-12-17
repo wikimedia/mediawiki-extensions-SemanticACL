@@ -23,10 +23,12 @@ use MediaWiki\Api\ApiResult;
 use MediaWiki\Content\TextContent;
 use MediaWiki\Content\WikitextContent;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\Exception\PermissionsError;
 use MediaWiki\Html\Html;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Parser\Parser;
+use MediaWiki\Permissions\PermissionStatus;
 use MediaWiki\Rest\Handler\ParsoidHandler;
 use MediaWiki\Rest\LocalizedHttpException;
 use MediaWiki\Revision\MutableRevisionRecord;
@@ -377,7 +379,11 @@ class SemanticACL {
 	 */
 	public static function onGetUserPermissionsErrors( $title, $user, $action, &$result ) {
 		// This hook is also triggered when displaying search results.
-		if ( !static::hasPermission( $title, $action, $user, false ) ) {
+		/* The restrictions of a deleted page are not applied to its title:
+		 * nothing of the page is left there but the lines of its deletion
+		 * log, hidden by onLogEventsListLineEnding(), and the title can be
+		 * created again by anyone allowed to create pages. */
+		if ( !static::hasPermission( $title, $action, $user, false, false ) ) {
 			$result = false;
 			return false;
 		}
@@ -536,6 +542,8 @@ class SemanticACL {
 				 * list=logevents, list=usercontribs…) keeps the title the
 				 * page had then: the page may have been moved since. */
 				$isChange = !$isPageSet && (bool)array_intersect_key( $value, self::API_CHANGE_KEYS );
+				// Whether the entry is about a page that cannot be told.
+				$unknownPage = false;
 				if ( $isChange && isset( $value['title'] ) && isset( $value['pageid'] ) &&
 					is_int( $value['pageid'] ) && $value['pageid'] > 0
 				) {
@@ -549,25 +557,21 @@ class SemanticACL {
 					( isset( $value['comment'] ) || isset( $value['parsedcomment'] ) )
 				) {
 					// The page the comment names cannot be told: fail closed.
-					$titles[] = Title::makeTitle( NS_SPECIAL, 'Badtitle/SemanticACL' );
+					$unknownPage = true;
 				}
 				$check = $isChange ? $changedReadable : $readable;
 
 				$unreadable = null;
 				foreach ( $titles as $title ) {
-					if ( $title && $title->isSpecial( 'Badtitle' ) ) {
-						$unreadable = $title;
-						break;
-					}
 					if ( !$check( $title ) ) {
 						$unreadable = $title;
 						break;
 					}
 				}
 
-				if ( !$unreadable ) {
+				if ( !$unreadable && !$unknownPage ) {
 					$node[$key] = $filter( $value, $key === 'pages' );
-				} elseif ( $isPageSet && isset( $requested[$unreadable->getPrefixedDBkey()] ) ) {
+				} elseif ( $unreadable && $isPageSet && isset( $requested[$unreadable->getPrefixedDBkey()] ) ) {
 					$node[$key] = array_filter(
 						$value,
 						static fn ( $name ) => in_array( $name, [ 'pageid', 'ns', 'title' ], true ) || ApiResult::isMetadataKey( $name ),
@@ -577,7 +581,8 @@ class SemanticACL {
 				} else {
 					unset( $node[$key] );
 					$removed = true;
-					$denied[$unreadable->getPrefixedDBkey()] ??= null;
+					// No title has an empty key: no warning is made for it.
+					$denied[$unreadable ? $unreadable->getPrefixedDBkey() : ''] ??= null;
 				}
 			}
 
@@ -1324,7 +1329,8 @@ class SemanticACL {
 				continue;
 			}
 			$title = Title::newFromText( $pageName );
-			if ( $title && !static::hasPermission( $title, 'read', $user, false ) ) {
+			// As the permission hook, without the restrictions of a deleted page.
+			if ( $title && !static::hasPermission( $title, 'read', $user, false, false ) ) {
 				$error = new LocalizedHttpException(
 					new MessageValue( 'rest-permission-denied-title', [ $title->getPrefixedText() ] ),
 					403
@@ -1352,6 +1358,59 @@ class SemanticACL {
 					403
 				);
 				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Refuse Special:EditTags for the revisions and the log entries of pages
+	 * the user cannot read.
+	 *
+	 * That special page lists the revisions or the log entries whose ids it
+	 * is given, with the title of their page, their author and their summary
+	 * or reason, to any user allowed to change tags (by default every
+	 * registered user), without checking the right to read the page: every
+	 * restricted revision could be read by trying the ids one by one. It
+	 * offers no hook on its lines, so the whole request is refused, which
+	 * also keeps the tags of what the user cannot read from being changed.
+	 *
+	 * @param \MediaWiki\SpecialPage\SpecialPage $special
+	 * @param string|null $subPage
+	 * @return bool
+	 */
+	public static function onSpecialPageBeforeExecute( $special, $subPage ) {
+		if ( $special->getName() !== 'EditTags' ) {
+			return true;
+		}
+
+		// The ids and the type, as SpecialEditTags::execute() reads them.
+		$request = $special->getRequest();
+		$ids = $request->getVal( 'ids' );
+		$ids = $ids !== null ? explode( ',', $ids ) : array_keys( $request->getArray( 'ids', [] ) );
+		$isLog = in_array( $request->getVal( 'type' ), [ 'logentry', 'logging' ], true );
+
+		$services = MediaWikiServices::getInstance();
+		$user = $special->getUser();
+		foreach ( array_unique( array_map( 'intval', $ids ) ) as $id ) {
+			if ( $id <= 0 ) {
+				continue;
+			}
+			if ( $isLog ) {
+				$entry = \MediaWiki\Logging\DatabaseLogEntry::newFromId(
+					$id, $services->getConnectionProvider()->getReplicaDatabase()
+				);
+				$canRead = !$entry || static::canReadLogEntry( $entry, $user );
+			} else {
+				$revision = $services->getRevisionLookup()->getRevisionById( $id );
+				$canRead = !$revision || static::hasPermission(
+					Title::newFromPageIdentity( $revision->getPage() ), 'read', $user, false
+				);
+			}
+			if ( !$canRead ) {
+				// The page is not named: its title may be restricted.
+				throw new PermissionsError( null, PermissionStatus::newFatal( 'badaccess-group0' ) );
 			}
 		}
 
@@ -1426,9 +1485,14 @@ class SemanticACL {
 	 * @param bool $disableCaching disable caching of the page being rendered when the
 	 *   verdict can vary by user, so it is rerendered for each user; pass false when
 	 *   the caller manages caching itself
+	 * @param bool|null $checkDeleted check a page that does not exist against the read
+	 *   restrictions of its last deleted revision; by default, when the caller manages
+	 *   caching itself
 	 * @return bool if the user is allowed to conduct the action
 	 */
-	protected static function hasPermission( $title, $action, $user, $disableCaching = true ) {
+	protected static function hasPermission(
+		$title, $action, $user, $disableCaching = true, ?bool $checkDeleted = null
+	) {
 		global $smwgNamespacesWithSemanticLinks;
 		$config = MediaWikiServices::getInstance()->getMainConfig();
 		$whitelistIPs = $config->get( 'SemanticACLWhitelistIPs' );
@@ -1440,8 +1504,10 @@ class SemanticACL {
 		 * whether to show something about the page, such as its log entries:
 		 * those manage caching themselves. During a parse there is nothing
 		 * of a deleted page to render, and it can be created again by anyone
-		 * allowed to create pages. */
-		$useDeleted = !$disableCaching && ( $action === 'read' || $action === 'raw' );
+		 * allowed to create pages: the callers deciding whether the title
+		 * itself can be reached do not ask for them, see
+		 * onGetUserPermissionsErrors(). */
+		$useDeleted = ( $checkDeleted ?? !$disableCaching ) && ( $action === 'read' || $action === 'raw' );
 
 		if ( $title->isTalkPage() ) {
 			// Talk pages can define their own ACL annotations. If the talk
@@ -1472,7 +1538,9 @@ class SemanticACL {
 				$workflow = $storage->get( $uuid );
 				if ( $workflow ) {
 					// If for some reason there is no associated workflow, do not fail.
-					return static::hasPermission( $workflow->getOwnerTitle(), $action, $user, $disableCaching );
+					return static::hasPermission(
+						$workflow->getOwnerTitle(), $action, $user, $disableCaching, $checkDeleted
+					);
 				}
 			}
 		}
@@ -1668,6 +1736,17 @@ class SemanticACL {
 						break;
 					}
 
+					/* Without a key in the request, or with one too short to
+					 * be the key of a page, there is nothing to compare the
+					 * key of the page with: the page is not expanded.
+					 * Expanding it runs everything it holds, its queries
+					 * included, which is far too slow for the lists checking
+					 * many pages (changes lists, logs, query results). */
+					$givenKey = RequestContext::getMain()->getRequest()->getQueryValues()[self::URL_ARG_NAME] ?? null;
+					if ( !is_string( $givenKey ) || strlen( $givenKey ) <= self::MIN_KEY_LENGTH ) {
+						break;
+					}
+
 					/* Expand all the templates in the accessed page to retrieve
 					 * the magic word. It will be stored in self::$_keys and set
 					 * there by the getPrivateLink() parser hook.
@@ -1716,8 +1795,6 @@ class SemanticACL {
 						self::$_keys = $outerKeys;
 					}
 
-					$query = RequestContext::getMain()->getRequest()->getQueryValues();
-
 					/* The page must define exactly one key. The function can
 					 * be called from anything the page transcludes, so if the
 					 * last call simply won, whoever can edit one of those
@@ -1728,11 +1805,9 @@ class SemanticACL {
 					// The key must be a certain length.
 					if (
 						strlen( $key ) > self::MIN_KEY_LENGTH &&
-						isset( $query[self::URL_ARG_NAME] ) &&
-						is_string( $query[self::URL_ARG_NAME] ) &&
 						// Constant-time comparison of the key provided in the
 						// request arguments against the key in the page.
-						hash_equals( $key, $query[self::URL_ARG_NAME] )
+						hash_equals( $key, $givenKey )
 					) {
 						// A matching key overrides the audience verdict.
 						$keyGrantsAccess = true;
@@ -1771,7 +1846,7 @@ class SemanticACL {
 		// Cascading ACL is not supported for talk pages.
 		if ( !$aclTypes && $isTalkPageWithOwnAcl ) {
 			$hasPermission = static::hasPermission(
-				$title->getSubjectPage(), $action, $user, $disableCaching
+				$title->getSubjectPage(), $action, $user, $disableCaching, $checkDeleted
 			);
 			self::$_permissionCache[$cacheKey] = $hasPermission;
 			return $hasPermission;
@@ -1786,7 +1861,7 @@ class SemanticACL {
 			if ( $visibleTypes ) {
 				// Re-check using the read permission: if the user cannot
 				// read the page, they certainly cannot edit it.
-				return static::hasPermission( $title, 'read', $user, $disableCaching );
+				return static::hasPermission( $title, 'read', $user, $disableCaching, $checkDeleted );
 			}
 		}
 
@@ -1823,7 +1898,7 @@ class SemanticACL {
 					self::$inCascadingLookup = true;
 					try {
 						$hasPermission = static::hasPermission(
-							$parent, $action, $user, $disableCaching
+							$parent, $action, $user, $disableCaching, $checkDeleted
 						);
 					} finally {
 						self::$inCascadingLookup = false;

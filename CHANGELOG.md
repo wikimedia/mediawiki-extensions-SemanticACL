@@ -62,8 +62,9 @@ All notable changes to the SemanticACL extension are documented in this file.
     restricted if deleted too; a subpage that still exists is not
     restricted by a deleted parent
   * users who could read the page still see its entries
-  * a deleted title can be created again by anyone allowed to create
-    pages; the page then follows its own restrictions
+  * the title of a deleted page stays open: it can be viewed, the lines
+    of its deletion log being hidden, and created again by anyone allowed
+    to create pages; the page then follows its own restrictions
   * the result is cached for a day per deleted revision
 
 * Fix moved pages leaking under their former title. Changes, log entries
@@ -100,6 +101,19 @@ All notable changes to the SemanticACL extension are documented in this file.
   restrictions of their parent, so found readable, and that verdict was
   cached for the rest of the request. All of them but the first were then
   listed to anyone
+* Fix restricted pages leaking through Special:EditTags, which lists the
+  revisions or the log entries whose ids it is given, with the title of
+  their page, their author and their summary or reason, to any user
+  allowed to change tags (by default every registered user): every
+  restricted revision could be read by trying the ids one by one. The
+  page is now refused when one of the ids is about a page the user cannot
+  read, which also keeps the tags of such revisions and log entries from
+  being changed
+* Checking a page with a private link key (`[[Visible to::key]]`) no
+  longer expands the page when the request carries no key, as nothing
+  could then match. Expanding the page runs everything it holds, its
+  queries included, and was done for every such page of every list
+  (lists of changes, logs, query results, API), making them very slow
 
 ## 0.6.0 (2026-12-01)
 

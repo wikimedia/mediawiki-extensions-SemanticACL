@@ -72,6 +72,7 @@
 		"NewPagesLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onNewPagesLineEnding",
 		"ApiCheckCanExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiCheckCanExecute",
 		"RestCheckCanExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onRestCheckCanExecute",
+		"SpecialPageBeforeExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSpecialPageBeforeExecute",
 		"SMW::Property::initProperties": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSMWPropertyinitProperties",
 		"SMW::Store::AfterQueryResultLookupComplete": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSMWStoreAfterQueryResultLookupComplete",
 		"BadImage": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onBadImage",
