@@ -91,6 +91,15 @@ All notable changes to the SemanticACL extension are documented in this file.
   `{revision}`) or, for Parsoid, in its body (`original.title`,
   `original.revid`), a page the user cannot read or a revision of such a
   page (`RestCheckCanExecute` hook)
+* Fix subpages of a restricted parent with a private link key
+  (`[[Visible to::key]]`) leaking through queries (`{{#ask}}`,
+  Special:Ask, `action=ask`) when the parent itself queries its subpages,
+  as a page listing meetings or tasks does. To find the key, the parent is
+  preprocessed while its restrictions are read for a subpage, which runs
+  its queries: the subpages they list were checked without the
+  restrictions of their parent, so found readable, and that verdict was
+  cached for the rest of the request. All of them but the first were then
+  listed to anyone
 
 ## 0.6.0 (2026-12-01)
 

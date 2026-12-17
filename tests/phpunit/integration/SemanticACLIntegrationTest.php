@@ -1806,6 +1806,68 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 	}
 
 	/**
+	 * Checking a subpage reads the restrictions of its cascading parent with
+	 * cascading off. A parent with a private link key is then preprocessed
+	 * to find its key, which runs the queries it holds: the subpages they
+	 * list were checked with cascading still off, so found readable, and
+	 * that verdict was cached for every later check. Listing the subpages
+	 * in a query then showed all of them but the first to anyone.
+	 */
+	public function testSmwQueryKeepsSubpagesOfKeyedParentRestricted(): void {
+		$this->overrideConfigValue( 'SemanticACLEnablePrivateLinks', true );
+		$parent = 'SemanticACLTest_' . __FUNCTION__;
+		$category = 'SemanticACLTest_' . __FUNCTION__ . '_Category';
+		// The subpages first, so the query of the parent finds them when saved.
+		$subpages = [];
+		foreach ( [ 'A', 'B', 'C' ] as $name ) {
+			$subpage = Title::newFromText( $parent . '/' . $name );
+			$subpages[] = $subpage->getPrefixedText();
+			$this->createPage( $subpage, "Subpage $name. [[Category:$category]]" );
+		}
+
+		$this->createPage( Title::newFromText( $parent ),
+			'[[Visible to::whitelist]][[Visible to::key]][[Visible to group::sysop]] '
+			. '[[Cascade permissions to subpages::true]] '
+			. '{{#SEMANTICACL_PRIVATE_LINK:a_long_enough_private_key}} '
+			. '{{#ask: [[~{{FULLPAGENAME}}/*]] }}'
+		);
+
+		RequestContext::getMain()->setUser( $this->getAnonUser() );
+		TestableSemanticACL::resetPermissionCache();
+		$this->enableBaseClassAcl();
+		try {
+			$query = \SMWQueryProcessor::createQuery(
+				"[[Category:$category]]",
+				\SMWQueryProcessor::getProcessedParams( [ 'limit' => 50 ] ),
+				\SMWQueryProcessor::SPECIAL_PAGE
+			);
+			$titles = array_map(
+				static fn ( $result ) => $result->getTitle()->getPrefixedText(),
+				StoreFactory::getStore()->getQueryResult( $query )->getResults()
+			);
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+
+		$this->assertSame( [], array_values( array_intersect( $subpages, $titles ) ),
+			'No subpage of the restricted parent is listed to an anonymous user' );
+
+		// The subpages are still listed to who can read them.
+		TestableSemanticACL::resetPermissionCache();
+		RequestContext::getMain()->setUser( $this->getTestSysop()->getUser() );
+		$this->enableBaseClassAcl();
+		try {
+			$titles = array_map(
+				static fn ( $result ) => $result->getTitle()->getPrefixedText(),
+				StoreFactory::getStore()->getQueryResult( $query )->getResults()
+			);
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+		$this->assertSame( $subpages, $titles );
+	}
+
+	/**
 	 * A subpage under a cascading parent carries no ACL value of its own. A
 	 * user allowed to read it gets it in query results, so the embedding
 	 * page must not be cached: that rendering would be served to viewers
@@ -3569,6 +3631,9 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		unset( $params['path'] );
 		$request = new \MediaWiki\Rest\RequestData( $params );
 
+		// Only the hook of SemanticACL: the wiki may restrict rest.php on its own.
+		$this->setTemporaryHook( 'RestCheckCanExecute', SemanticACL::class . '::onRestCheckCanExecute' );
+
 		$context = RequestContext::getMain();
 		$context->setUser( $user );
 		$responseFactory = new \MediaWiki\Rest\ResponseFactory( [] );
@@ -3599,6 +3664,13 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 	 * title given with it.
 	 */
 	public function testRestLegacyParsoidRoutesRefuseRestrictedPage(): void {
+		// The requests are run with this hook only, see runRestRequest().
+		$extension = json_decode( file_get_contents( __DIR__ . '/../../../extension.json' ), true );
+		$this->assertSame(
+			'MediaWiki\\Extension\\SemanticACL\\SemanticACL::onRestCheckCanExecute',
+			$extension['Hooks']['RestCheckCanExecute'] ?? null
+		);
+
 		$this->overrideConfigValue( 'RestAPIAdditionalRouteFiles', [
 			MW_INSTALL_PATH . '/vendor/wikimedia/parsoid/extension/restRoutes.json',
 		] );

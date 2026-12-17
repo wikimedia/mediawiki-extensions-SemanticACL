@@ -71,7 +71,8 @@ class SemanticACL {
 
 	/**
 	 * When true, cascading permission lookups are suppressed.
-	 * Used as a recursion guard in hasPermission().
+	 * Used as a recursion guard in hasPermission(). The verdicts made
+	 * meanwhile are only valid within the lookup: they are cached apart.
 	 */
 	private static bool $inCascadingLookup = false;
 
@@ -1562,8 +1563,13 @@ class SemanticACL {
 			}
 		}
 
-		// Return the permission if it was computed before.
-		$cacheKey = $title->getFullText() . '-' . $action . '-' . $user->getId() . ( $useDeleted ? '-deleted' : '' );
+		/* Return the permission if it was computed before. A verdict made
+		 * while cascading is suppressed is cached apart: during the lookup of
+		 * a parent, a private link key is found by preprocessing the parent,
+		 * which runs the queries it holds, and the pages they list, often its
+		 * own subpages, are checked without their parent's restrictions. */
+		$cacheKey = $title->getFullText() . '-' . $action . '-' . $user->getId() . ( $useDeleted ? '-deleted' : '' )
+			. ( self::$inCascadingLookup ? '-nocascade' : '' );
 		if ( isset( self::$_permissionCache[$cacheKey] ) ) {
 			return self::$_permissionCache[$cacheKey];
 		}
