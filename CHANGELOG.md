@@ -80,6 +80,17 @@ All notable changes to the SemanticACL extension are documented in this file.
   In `list=recentchanges` of the API, such a change is left out for
   users who are not `sacl-exempt` when it is asked for with its comment
   but without its ids (`rcprop=ids`), as the page cannot be told
+* Fix restricted pages leaking through the REST API (`rest.php`). The
+  legacy routes of Parsoid (`/{domain}/v3/page/…` and
+  `/{domain}/v3/transform/…`, registered while `$wgParsoidEnableREST` is
+  true, the default) check no right: they served the wikitext and HTML of
+  any page to anyone, old revisions included, and a revision could be
+  asked for by its id with the title of another page, so every restricted
+  revision could be read by trying the ids one by one. SemanticACL now
+  refuses (403) every REST request naming, in its path (`{title}`,
+  `{revision}`) or, for Parsoid, in its body (`original.title`,
+  `original.revid`), a page the user cannot read or a revision of such a
+  page (`RestCheckCanExecute` hook)
 
 ## 0.6.0 (2026-12-01)
 

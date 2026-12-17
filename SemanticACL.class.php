@@ -27,6 +27,8 @@ use MediaWiki\Html\Html;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
 use MediaWiki\Parser\Parser;
+use MediaWiki\Rest\Handler\ParsoidHandler;
+use MediaWiki\Rest\LocalizedHttpException;
 use MediaWiki\Revision\MutableRevisionRecord;
 use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Title\Title;
@@ -36,6 +38,7 @@ use SMW\DIWikiPage;
 use SMW\Query\QueryResult;
 use SMW\Store;
 use SMW\StoreFactory;
+use Wikimedia\Message\MessageValue;
 
 /**
  * SemanticACL extension main class.
@@ -1266,6 +1269,89 @@ class SemanticACL {
 		if ( $title && !static::hasPermission( $title, 'read', $user, false ) ) {
 			$message = [ 'apierror-cannotviewtitle', wfEscapeWikiText( $title->getPrefixedText() ) ];
 			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Refuse a request of the REST API (rest.php) naming a page the user
+	 * cannot read, or a revision of such a page.
+	 *
+	 * The handlers of the REST API are expected to check the right to read
+	 * the page they serve, which SemanticACL answers through
+	 * getUserPermissionsErrors. Those of the legacy Parsoid routes
+	 * (/{domain}/v3/page/... and /{domain}/v3/transform/..., registered
+	 * when $wgParsoidEnableREST is true, the default) check nothing: they
+	 * served the wikitext and HTML of any page, old revisions included, a
+	 * revision being looked up by its id whatever the title given with it.
+	 *
+	 * The check is made on every route, by the names of their parameters:
+	 * {title} and {revision} in the path and, for the handlers based on
+	 * ParsoidHandler, the original.title and original.revid of the body,
+	 * which replace them. A revision is checked against the page it belongs
+	 * to. Routes naming a page by another parameter are not covered and
+	 * must check the right to read it themselves, as those of MediaWiki do.
+	 *
+	 * @param \MediaWiki\Rest\Module\Module $module
+	 * @param \MediaWiki\Rest\Handler $handler
+	 * @param string $path
+	 * @param \MediaWiki\Rest\RequestInterface $request
+	 * @param \MediaWiki\Rest\HttpException|null &$error
+	 * @return bool False to refuse the request, $error being set.
+	 */
+	public static function onRestCheckCanExecute( $module, $handler, $path, $request, &$error ): bool {
+		$pathParams = $request->getPathParams();
+		$pageNames = [ $pathParams['title'] ?? null ];
+		$revisionIds = [ $pathParams['revision'] ?? null ];
+
+		if ( $handler instanceof ParsoidHandler && $request->getMethod() === 'POST' ) {
+			// ParsoidHandler reads the body as parsed for the handler.
+			$body = $request->getParsedBody() ?? $request->getPostParams();
+			$original = $body['original'] ?? null;
+			if ( is_array( $original ) ) {
+				$pageNames[] = $original['title'] ?? null;
+				$revisionIds[] = $original['revid'] ?? null;
+			}
+		}
+
+		$services = MediaWikiServices::getInstance();
+		$user = $services->getUserFactory()->newFromAuthority( $handler->getAuthority() );
+
+		foreach ( $pageNames as $pageName ) {
+			if ( !is_string( $pageName ) || $pageName === '' ) {
+				continue;
+			}
+			$title = Title::newFromText( $pageName );
+			if ( $title && !static::hasPermission( $title, 'read', $user, false ) ) {
+				$error = new LocalizedHttpException(
+					new MessageValue( 'rest-permission-denied-title', [ $title->getPrefixedText() ] ),
+					403
+				);
+				return false;
+			}
+		}
+
+		foreach ( $revisionIds as $revisionId ) {
+			// Cast as ParsoidHandler does: "12abc" names revision 12.
+			$revisionId = is_scalar( $revisionId ) ? (int)$revisionId : 0;
+			if ( $revisionId <= 0 ) {
+				continue;
+			}
+			$revision = $services->getRevisionLookup()->getRevisionById( $revisionId );
+			if ( !$revision ) {
+				// The handler reports the missing revision itself.
+				continue;
+			}
+			$title = Title::newFromPageIdentity( $revision->getPage() );
+			if ( !static::hasPermission( $title, 'read', $user, false ) ) {
+				// The title of the page is not given: it may be restricted.
+				$error = new LocalizedHttpException(
+					new MessageValue( 'rest-permission-denied-revision', [ $revisionId ] ),
+					403
+				);
+				return false;
+			}
 		}
 
 		return true;

@@ -3550,4 +3550,133 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		$this->assertTrue( $hookResult );
 		$this->assertFalse( $bad );
 	}
+
+	// --- REST API (rest.php) tests ---
+
+	/**
+	 * Execute a request of the REST API as a user, as rest.php would.
+	 *
+	 * @param array $params Parameters of the RequestData constructor, "path"
+	 *   standing for the URI, relative to the root of the REST API.
+	 * @param \MediaWiki\User\User $user
+	 * @return array Status and body of the response.
+	 */
+	private function runRestRequest( array $params, $user ): array {
+		// The path is given relative to the root of the REST API.
+		$params['uri'] = new \GuzzleHttp\Psr7\Uri(
+			$this->getServiceContainer()->getMainConfig()->get( 'RestPath' ) . $params['path']
+		);
+		unset( $params['path'] );
+		$request = new \MediaWiki\Rest\RequestData( $params );
+
+		$context = RequestContext::getMain();
+		$context->setUser( $user );
+		$responseFactory = new \MediaWiki\Rest\ResponseFactory( [] );
+		$router = \MediaWiki\Rest\EntryPoint::createRouter(
+			$this->getServiceContainer(),
+			$context,
+			$request,
+			$responseFactory,
+			new \MediaWiki\Rest\CorsUtils(
+				new \MediaWiki\Config\ServiceOptions(
+					\MediaWiki\Rest\CorsUtils::CONSTRUCTOR_OPTIONS,
+					$this->getServiceContainer()->getMainConfig()
+				),
+				$responseFactory,
+				$user
+			)
+		);
+		TestableSemanticACL::resetPermissionCache();
+		$response = $router->execute( $request );
+
+		return [ $response->getStatusCode(), (string)$response->getBody() ];
+	}
+
+	/**
+	 * The legacy routes of Parsoid (/{domain}/v3/...) check no right: they
+	 * must not serve a restricted page, named by its title or by the id of
+	 * one of its revisions, given in the path or in the body, whatever the
+	 * title given with it.
+	 */
+	public function testRestLegacyParsoidRoutesRefuseRestrictedPage(): void {
+		$this->overrideConfigValue( 'RestAPIAdditionalRouteFiles', [
+			MW_INSTALL_PATH . '/vendor/wikimedia/parsoid/extension/restRoutes.json',
+		] );
+		$domain = parse_url( $this->getServiceContainer()->getMainConfig()->get( 'Server' ), PHP_URL_HOST );
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$restrictedRevision = $restrictedTitle->getLatestRevID();
+		$public = rawurlencode( $publicTitle->getPrefixedDBkey() );
+		$restricted = rawurlencode( $restrictedTitle->getPrefixedDBkey() );
+		$anon = $this->getAnonUser();
+
+		$this->enableBaseClassAcl();
+		try {
+			[ $status, $body ] = $this->runRestRequest(
+				[ 'path' => "/$domain/v3/page/wikitext/$public" ], $anon );
+			$this->assertSame( 200, $status, 'A public page is served' );
+			$this->assertStringContainsString( 'Public content.', $body );
+
+			$requests = [
+				'title in the path' => [ 'path' => "/$domain/v3/page/wikitext/$restricted" ],
+				'revision in the path' => [ 'path' => "/$domain/v3/page/wikitext/$public/$restrictedRevision" ],
+				'revision in the path with trailing text' => [
+					'path' => "/$domain/v3/page/html/$public/{$restrictedRevision}x",
+				],
+				'revision in the body' => [
+					'path' => "/$domain/v3/transform/wikitext/to/html/$public",
+					'method' => 'POST',
+					'headers' => [ 'Content-Type' => 'application/json' ],
+					'bodyContents' => json_encode( [ 'original' => [ 'revid' => $restrictedRevision ] ] ),
+				],
+				'title in the body' => [
+					'path' => "/$domain/v3/transform/wikitext/to/html",
+					'method' => 'POST',
+					// Without wikitext, the current one of the page is converted.
+					'postParams' => [ 'original' => [ 'title' => $restrictedTitle->getPrefixedText() ] ],
+					'headers' => [ 'Content-Type' => 'application/x-www-form-urlencoded' ],
+				],
+			];
+			foreach ( $requests as $name => $params ) {
+				[ $status, $body ] = $this->runRestRequest( $params, $anon );
+				$this->assertSame( 403, $status, "Refused: $name" );
+				$this->assertStringNotContainsString( 'Members only', $body, $name );
+			}
+
+			[ $status, $body ] = $this->runRestRequest(
+				[ 'path' => "/$domain/v3/page/wikitext/$restricted" ],
+				$this->getMutableTestUser()->getUser()
+			);
+			$this->assertSame( 200, $status, 'A registered user reads the page' );
+			$this->assertStringContainsString( 'Members only', $body );
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+	}
+
+	/**
+	 * The routes of MediaWiki check the right to read the page themselves;
+	 * the hook must not refuse what they serve to a user allowed to read it,
+	 * nor the routes naming no page.
+	 */
+	public function testRestCoreRoutesStillServed(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$public = rawurlencode( $publicTitle->getPrefixedDBkey() );
+		$restricted = rawurlencode( $restrictedTitle->getPrefixedDBkey() );
+
+		$this->enableBaseClassAcl();
+		try {
+			[ $status ] = $this->runRestRequest( [ 'path' => "/v1/page/$public" ], $this->getAnonUser() );
+			$this->assertSame( 200, $status );
+			[ $status ] = $this->runRestRequest( [ 'path' => "/v1/page/$restricted" ], $this->getAnonUser() );
+			$this->assertSame( 403, $status );
+			[ $status ] = $this->runRestRequest(
+				[ 'path' => "/v1/page/$restricted" ], $this->getMutableTestUser()->getUser() );
+			$this->assertSame( 200, $status );
+			[ $status ] = $this->runRestRequest(
+				[ 'path' => '/v1/search/page', 'queryParams' => [ 'q' => 'x' ] ], $this->getAnonUser() );
+			$this->assertSame( 200, $status );
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+	}
 }
