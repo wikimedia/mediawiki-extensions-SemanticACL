@@ -1,0 +1,22 @@
+{
+	"@metadata": {
+		"authors": [
+			"Tauqeerkhansurani"
+		]
+	},
+	"sacl-desc": "Semantic MediaWiki خاصیتاں نال رسائی پابندیاں لاوݨ دی سہولت ݙیندا ہے",
+	"sacl-denied": "تساں ایں ورقے دی رسائی فہرست وچ کائنی ہو۔",
+	"action-sacl-exempt": "سیمینٹک ACLs توں مستثنیٰ ہووو",
+	"right-sacl-exempt": "سیمینٹک ACLs توں مستثنیٰ ہووو",
+	"action-view-non-categorized-media": "غیر کیٹیگری آلیاں میڈیا فائلاں ݙیکھو",
+	"right-view-non-categorized-media": "غیر زمرہ بند میڈیا فائلاں ویکھو",
+	"sacl-property-visibility": "جیہڑے ݙیکھ سڳن",
+	"sacl-property-visibility-wl-group": "گروپ ݙیکھ سڳے",
+	"sacl-property-visibility-wl-user": "ورتُو ݙیکھ سڳے",
+	"sacl-property-editable": "جیہڑے ترمیم کر سڳن",
+	"sacl-property-editable-wl-group": "گروپ ترمیم کر سڳے",
+	"sacl-property-editable-wl-user": "ورتُو ترمیم کر سڳے",
+	"sacl-key-too-short": "کنجی 6 حروف توں زائد لمبی ہووݨی چاہیدی ہے۔",
+	"sacl-private-links-disabled": "نجی لنک تہاݙے منتظم غیر فعال کر ݙتے ہن",
+	"sacl-property-cascade-permissions": "ذیلی ورقیاں تے حقوق لاگو کرو"
+}
