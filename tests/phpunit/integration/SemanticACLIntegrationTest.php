@@ -7,12 +7,15 @@ use MediaWiki\Content\WikitextContent;
 use MediaWiki\Context\DerivativeContext;
 use MediaWiki\Context\RequestContext;
 use MediaWiki\Deferred\DeferredUpdates;
+use MediaWiki\Exception\PermissionsError;
 use MediaWiki\Extension\SemanticACL\SemanticACL;
+use MediaWiki\Output\OutputPage;
 use MediaWiki\Page\Article;
 use MediaWiki\Parser\Parser;
 use MediaWiki\Parser\ParserOptions;
 use MediaWiki\Request\FauxRequest;
 use MediaWiki\Revision\SlotRecord;
+use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\Title\Title;
 use MediaWikiIntegrationTestCase;
 use SMW\DIWikiPage;
@@ -132,9 +135,14 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 	 *      page save from the static pending list into MediaWiki's DeferredUpdates queue.
 	 *   2. DeferredUpdates::doUpdates() — processes the full deferred chain including
 	 *      LinksUpdate → LinksUpdateComplete → DataUpdater → SQLStoreUpdater.
+	 *
+	 * @param Title $title
+	 * @param string $wikitext
+	 * @param string $summary The summary of the edit.
+	 * @param \MediaWiki\Permissions\Authority|null $performer The editor, a test user by default.
 	 */
-	private function createPage( Title $title, string $wikitext ): void {
-		$status = $this->editPage( $title, $wikitext );
+	private function createPage( Title $title, string $wikitext, string $summary = '', $performer = null ): void {
+		$status = $this->editPage( $title, $wikitext, $summary, NS_MAIN, $performer );
 		if ( !$status->isOK() ) {
 			$this->fail( 'Could not create test page: ' . $status->getMessage()->text() );
 		}
@@ -1420,6 +1428,53 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 	}
 
 	/**
+	 * Finding the key of a page means expanding the page with everything it
+	 * holds, its queries included: far too slow for the lists checking many
+	 * pages (changes lists, logs, query results). Without a key in the
+	 * request there is nothing to compare it with: the page must not be
+	 * expanded.
+	 */
+	public function testKeyedPageIsNotExpandedWithoutKeyInRequest(): void {
+		$this->overrideConfigValue( 'SemanticACLEnablePrivateLinks', true );
+		$key = 'my_secret_key_123';
+		$prefix = 'SemanticACLTest_' . __FUNCTION__;
+		$template = Title::newFromText( $prefix, NS_TEMPLATE );
+		$title = Title::newFromText( $prefix );
+		$this->createPage( $template, 'Template content.' );
+		$this->createPage( $title,
+			'[[Visible to::users]][[Visible to::key]] {{#SEMANTICACL_PRIVATE_LINK:' . $key . '}} ' .
+			'{{' . $template->getText() . '}}'
+		);
+
+		// The template is fetched whenever the page is expanded.
+		$expansions = 0;
+		$this->setTemporaryHook(
+			'BeforeParserFetchTemplateRevisionRecord',
+			static function ( $contextTitle, $fetched ) use ( &$expansions, $template ) {
+				if ( $template->isSameLinkAs( $fetched ) ) {
+					$expansions++;
+				}
+			}
+		);
+		$anon = $this->getAnonUser();
+		RequestContext::getMain()->setUser( $anon );
+		$check = static function ( array $query ) use ( $title, $anon, &$expansions ) {
+			RequestContext::getMain()->setRequest( new FauxRequest( $query ) );
+			TestableSemanticACL::resetPermissionCache();
+			$expansions = 0;
+			return TestableSemanticACL::checkPermission( $title, 'read', $anon, false );
+		};
+
+		$this->assertFalse( $check( [] ), 'Denied without a key' );
+		$this->assertSame( 0, $expansions, 'The page is not expanded without a key' );
+		$this->assertFalse( $check( [ 'semanticacl-key' => 'short' ] ), 'Denied with a key too short' );
+		$this->assertSame( 0, $expansions, 'The page is not expanded for a key too short to be one' );
+		$this->assertFalse( $check( [ 'semanticacl-key' => 'wrong_key_value' ] ), 'Denied with a wrong key' );
+		$this->assertGreaterThan( 0, $expansions, 'The page is expanded to find its key' );
+		$this->assertTrue( $check( [ 'semanticacl-key' => $key ] ), 'Allowed with the key' );
+	}
+
+	/**
 	 * A page restricted to 'users' but also carrying a 'key' ACL type must
 	 * grant access to an anonymous visitor who supplies the correct private
 	 * link key in the URL.  The key is embedded in the page via the
@@ -1796,6 +1851,68 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		} finally {
 			$this->disableBaseClassAcl();
 		}
+	}
+
+	/**
+	 * Checking a subpage reads the restrictions of its cascading parent with
+	 * cascading off. A parent with a private link key is then preprocessed
+	 * to find its key, which runs the queries it holds: the subpages they
+	 * list were checked with cascading still off, so found readable, and
+	 * that verdict was cached for every later check. Listing the subpages
+	 * in a query then showed all of them but the first to anyone.
+	 */
+	public function testSmwQueryKeepsSubpagesOfKeyedParentRestricted(): void {
+		$this->overrideConfigValue( 'SemanticACLEnablePrivateLinks', true );
+		$parent = 'SemanticACLTest_' . __FUNCTION__;
+		$category = 'SemanticACLTest_' . __FUNCTION__ . '_Category';
+		// The subpages first, so the query of the parent finds them when saved.
+		$subpages = [];
+		foreach ( [ 'A', 'B', 'C' ] as $name ) {
+			$subpage = Title::newFromText( $parent . '/' . $name );
+			$subpages[] = $subpage->getPrefixedText();
+			$this->createPage( $subpage, "Subpage $name. [[Category:$category]]" );
+		}
+
+		$this->createPage( Title::newFromText( $parent ),
+			'[[Visible to::whitelist]][[Visible to::key]][[Visible to group::sysop]] '
+			. '[[Cascade permissions to subpages::true]] '
+			. '{{#SEMANTICACL_PRIVATE_LINK:a_long_enough_private_key}} '
+			. '{{#ask: [[~{{FULLPAGENAME}}/*]] }}'
+		);
+
+		RequestContext::getMain()->setUser( $this->getAnonUser() );
+		TestableSemanticACL::resetPermissionCache();
+		$this->enableBaseClassAcl();
+		try {
+			$query = \SMWQueryProcessor::createQuery(
+				"[[Category:$category]]",
+				\SMWQueryProcessor::getProcessedParams( [ 'limit' => 50 ] ),
+				\SMWQueryProcessor::SPECIAL_PAGE
+			);
+			$titles = array_map(
+				static fn ( $result ) => $result->getTitle()->getPrefixedText(),
+				StoreFactory::getStore()->getQueryResult( $query )->getResults()
+			);
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+
+		$this->assertSame( [], array_values( array_intersect( $subpages, $titles ) ),
+			'No subpage of the restricted parent is listed to an anonymous user' );
+
+		// The subpages are still listed to who can read them.
+		TestableSemanticACL::resetPermissionCache();
+		RequestContext::getMain()->setUser( $this->getTestSysop()->getUser() );
+		$this->enableBaseClassAcl();
+		try {
+			$titles = array_map(
+				static fn ( $result ) => $result->getTitle()->getPrefixedText(),
+				StoreFactory::getStore()->getQueryResult( $query )->getResults()
+			);
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+		$this->assertSame( $subpages, $titles );
 	}
 
 	/**
@@ -2196,6 +2313,844 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 
 			$this->assertStringContainsString( $publicTitle->getPrefixedText(), $json, $name );
 			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $json, $name );
+		}
+	}
+
+	/**
+	 * Have a new user edit a public and a restricted page, each with a
+	 * summary of its own.
+	 *
+	 * @return array The editor, the public page and the restricted page.
+	 */
+	private function createContributions( string $prefix ): array {
+		$editor = $this->getMutableTestUser()->getUser();
+		$publicTitle = Title::newFromText( 'SemanticACLTest_' . $prefix . '_Public' );
+		$restrictedTitle = Title::newFromText( 'SemanticACLTest_' . $prefix . '_Restricted' );
+		$this->createPage( $publicTitle, '[[Visible to::public]] Public content.', 'Public summary', $editor );
+		$this->createPage( $restrictedTitle, '[[Visible to::users]] Members only.', 'Secret summary', $editor );
+
+		return [ $editor, $publicTitle, $restrictedTitle ];
+	}
+
+	/**
+	 * Render Special:Contributions of a user for a viewer.
+	 *
+	 * @param string $target The name of the user whose contributions are listed.
+	 * @param \MediaWiki\User\User $viewer
+	 * @return string The HTML of the page.
+	 */
+	private function renderContributions( string $target, $viewer ): string {
+		return $this->renderSpecialPage( 'Contributions', $target, $viewer );
+	}
+
+	/**
+	 * Render a special page for a viewer.
+	 *
+	 * @param string $name The canonical name of the special page.
+	 * @param string|null $subPage
+	 * @param \MediaWiki\User\User $viewer
+	 * @param array $params The parameters of the request.
+	 * @param bool $run Run the page as MediaWiki does, with the hooks made
+	 *   before and after it is executed.
+	 * @return string The HTML of the page.
+	 */
+	private function renderSpecialPage(
+		string $name, ?string $subPage, $viewer, array $params = [], bool $run = false
+	): string {
+		$title = SpecialPage::getTitleFor( $name, $subPage );
+		/* Also the main request: the list of changes is made from it (see
+		 * SemanticACL::onFetchChangesList()), and the Atom feed links to
+		 * itself with its URL. */
+		$request = new FauxRequest( $params );
+		$request->setRequestURL( $title->getLocalURL( $params ) );
+		$this->setRequest( $request );
+		RequestContext::getMain()->setUser( $viewer );
+		$context = new DerivativeContext( RequestContext::getMain() );
+		$context->setUser( $viewer );
+		$context->setRequest( $request );
+		$context->setTitle( $title );
+		$output = new OutputPage( $context );
+		$context->setOutput( $output );
+
+		$page = $this->getServiceContainer()->getSpecialPageFactory()->getPage( $name );
+		$page->setContext( $context );
+
+		$this->enableBaseClassAcl();
+		try {
+			if ( $run ) {
+				$page->run( $subPage );
+			} else {
+				$page->execute( $subPage );
+			}
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+
+		return $output->getHTML();
+	}
+
+	/**
+	 * Special:Contributions shows the title of each page edited and the
+	 * summary of the edit: the lines about a page the viewer cannot read must
+	 * be left out.
+	 */
+	public function testContributionsOmitRestrictedPageForAnonymous(): void {
+		[ $editor, $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+
+		$html = $this->renderContributions( $editor->getName(), $this->getAnonUser() );
+
+		$this->assertStringContainsString( $publicTitle->getPrefixedText(), $html );
+		$this->assertStringContainsString( 'Public summary', $html );
+		$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html );
+		$this->assertStringNotContainsString( 'Secret summary', $html );
+	}
+
+	/**
+	 * A user allowed to read the page still sees its lines in
+	 * Special:Contributions.
+	 */
+	public function testContributionsShowRestrictedPageForRegisteredUser(): void {
+		[ $editor, , $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+
+		$html = $this->renderContributions( $editor->getName(), $this->getTestUser()->getUser() );
+
+		$this->assertStringContainsString( $restrictedTitle->getPrefixedText(), $html );
+		$this->assertStringContainsString( 'Secret summary', $html );
+	}
+
+	/**
+	 * Special:Contributions included in a page ({{Special:Contributions/…}},
+	 * as in the template of user pages) must leave out the same lines.
+	 */
+	public function testIncludedContributionsOmitRestrictedPageForAnonymous(): void {
+		[ $editor, $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+		$anon = $this->getAnonUser();
+		RequestContext::getMain()->setUser( $anon );
+
+		$this->enableBaseClassAcl();
+		try {
+			$html = $this->getServiceContainer()->getParserFactory()->create()->parse(
+				'{{Special:Contributions/' . $editor->getName() . '}}',
+				Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Host' ),
+				ParserOptions::newFromUser( $anon )
+			)->getRawText();
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+
+		$this->assertStringContainsString( 'Public summary', $html );
+		$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html );
+		$this->assertStringNotContainsString( 'Secret summary', $html );
+	}
+
+	/**
+	 * The contributions feed (action=feedcontributions) must leave out the
+	 * edits of pages the user cannot read. Core already checks the read
+	 * permission for the revisions it lists; the hook covers the items
+	 * StructuredDiscussions adds (see the test below).
+	 */
+	public function testContributionsFeedOmitsRestrictedPageForAnonymous(): void {
+		[ $editor, $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+		$anon = $this->getAnonUser();
+
+		RequestContext::getMain()->setUser( $anon );
+		$context = new DerivativeContext( RequestContext::getMain() );
+		$context->setRequest( new FauxRequest( [
+			'action' => 'feedcontributions',
+			'user' => $editor->getName(),
+		] ) );
+		$context->setUser( $anon );
+		$this->clearHook( 'ApiCheckCanExecute' );
+
+		$this->enableBaseClassAcl();
+		try {
+			$main = new ApiMain( $context );
+			$main->execute();
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+
+		$titles = array_map(
+			static fn ( $item ) => $item->getTitle(),
+			$main->getResult()->getResultData( [ '_feeditems' ] ) ?? []
+		);
+		$this->assertContains( $publicTitle->getPrefixedText(), $titles );
+		$this->assertNotContains( $restrictedTitle->getPrefixedText(), $titles );
+	}
+
+	/**
+	 * Special:RecentChanges shows the title of each page changed and the
+	 * summary of the change: the changes to a page the viewer cannot read
+	 * must be left out, in the default mode (one line per change) as in the
+	 * grouped mode, where a group of changes to a page is shown under its
+	 * title.
+	 */
+	public function testRecentChangesOmitRestrictedPageForAnonymous(): void {
+		[ , $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+		// A second change, so the grouped mode shows a group for the page.
+		$this->createPage( $restrictedTitle, '[[Visible to::users]] Members only, again.', 'Secret summary 2' );
+
+		foreach ( [ 'one line per change' => 0, 'grouped' => 1 ] as $mode => $enhanced ) {
+			$html = $this->renderSpecialPage( 'Recentchanges', null, $this->getAnonUser(), [
+				'enhanced' => $enhanced, 'days' => 1, 'limit' => 50,
+			] );
+
+			$this->assertStringContainsString( 'Public summary', $html, $mode );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html, $mode );
+			$this->assertStringNotContainsString( 'Secret summary', $html, $mode );
+		}
+	}
+
+	/**
+	 * A user allowed to read the page still sees its changes in
+	 * Special:RecentChanges.
+	 */
+	public function testRecentChangesShowRestrictedPageForRegisteredUser(): void {
+		[ , , $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+
+		foreach ( [ 'one line per change' => 0, 'grouped' => 1 ] as $mode => $enhanced ) {
+			$html = $this->renderSpecialPage( 'Recentchanges', null, $this->getTestUser()->getUser(), [
+				'enhanced' => $enhanced, 'days' => 1, 'limit' => 50,
+			] );
+
+			$this->assertStringContainsString( 'Secret summary', $html, $mode );
+		}
+	}
+
+	/**
+	 * Add a log entry, also recorded in the recent changes.
+	 *
+	 * @param string $type
+	 * @param string $subtype
+	 * @param Title $target
+	 * @param string $comment
+	 * @param array $parameters
+	 * @param \MediaWiki\User\UserIdentity|null $performer A sysop by default.
+	 */
+	private function addLogEntry(
+		string $type, string $subtype, Title $target, string $comment, array $parameters = [], $performer = null
+	): void {
+		$entry = new \MediaWiki\Logging\ManualLogEntry( $type, $subtype );
+		$entry->setPerformer( $performer ?? $this->getTestSysop()->getUser() );
+		$entry->setTarget( $target );
+		$entry->setComment( $comment );
+		$entry->setParameters( $parameters );
+		$entry->publish( $entry->insert() );
+		DeferredUpdates::doUpdates();
+	}
+
+	/**
+	 * Special:Log, and the log entries of Special:RecentChanges, show the
+	 * title of the page and the reason of the action: the entries about a
+	 * page the viewer cannot read must be hidden, including a move of a page
+	 * to a restricted title, whose old title (a redirect) can be read.
+	 */
+	public function testLogOmitsRestrictedPageForAnonymous(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$this->addLogEntry( 'delete', 'delete', $publicTitle, 'Public reason' );
+		$this->addLogEntry( 'delete', 'delete', $restrictedTitle, 'Secret reason' );
+		$this->addLogEntry( 'move', 'move', $publicTitle, 'Secret move', [
+			'4::target' => $restrictedTitle->getPrefixedText(),
+			'5::noredir' => '0',
+		] );
+
+		$pages = [
+			'Special:Log' => $this->renderSpecialPage( 'Log', null, $this->getAnonUser() ),
+			'Special:RecentChanges' => $this->renderSpecialPage( 'Recentchanges', null, $this->getAnonUser(), [
+				'enhanced' => 0, 'days' => 1, 'limit' => 50,
+			] ),
+			'Special:RecentChanges, grouped' => $this->renderSpecialPage( 'Recentchanges', null, $this->getAnonUser(), [
+				'enhanced' => 1, 'days' => 1, 'limit' => 50,
+			] ),
+		];
+		foreach ( $pages as $page => $html ) {
+			$this->assertStringContainsString( 'Public reason', $html, $page );
+			$this->assertStringNotContainsString( 'Secret reason', $html, $page );
+			$this->assertStringNotContainsString( 'Secret move', $html, $page );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html, $page );
+		}
+	}
+
+	/**
+	 * In the grouped mode of Special:RecentChanges, log entries are grouped
+	 * by type of log whatever their page, under a header listing the users
+	 * who made them: the user who made an entry about a page the viewer
+	 * cannot read must not be listed.
+	 */
+	public function testGroupedLogHeaderOmitsUsersOfHiddenEntries(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$publicPerformer = $this->getMutableTestUser()->getUser();
+		$secretPerformer = $this->getMutableTestUser()->getUser();
+		// Two entries of the same type, so they are shown as a group.
+		$this->addLogEntry( 'delete', 'delete', $publicTitle, 'Public reason', [], $publicPerformer );
+		$this->addLogEntry( 'delete', 'delete', $publicTitle, 'Public reason 2', [], $publicPerformer );
+		$this->addLogEntry( 'delete', 'delete', $restrictedTitle, 'Secret reason', [], $secretPerformer );
+
+		$html = $this->renderSpecialPage( 'Recentchanges', null, $this->getAnonUser(), [
+			'enhanced' => 1, 'days' => 1, 'limit' => 50,
+		] );
+
+		$this->assertStringContainsString( 'Public reason', $html );
+		$this->assertStringContainsString( $publicPerformer->getName(), $html );
+		$this->assertStringNotContainsString( $secretPerformer->getName(), $html );
+	}
+
+	/**
+	 * A log entry about a readable page may name a restricted one: a page
+	 * moved to a restricted title leaves a redirect anyone can read at its
+	 * old title. Such an entry must be left out of the feed of the recent
+	 * changes and of the lists of the API, which show the new title.
+	 */
+	public function testMoveToRestrictedTitleOmittedFromFeedsAndApi(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		// On another page: the feed cannot tell apart two entries made in the
+		// same second on the same page, and would leave both out.
+		$otherTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Other' );
+		$this->createPage( $otherTitle, '[[Visible to::public]] Public content.' );
+		$this->addLogEntry( 'delete', 'delete', $otherTitle, 'Public reason' );
+		$this->addLogEntry( 'move', 'move', $publicTitle, 'Secret move', [
+			'4::target' => $restrictedTitle->getPrefixedText(),
+			'5::noredir' => '0',
+		] );
+		$anon = $this->getAnonUser();
+
+		$items = $this->runApiFeedRequest(
+			[ 'action' => 'feedrecentchanges', 'days' => 1, 'limit' => 50 ],
+			$anon
+		);
+		$feed = json_encode( array_map( 'get_object_vars', $items ) );
+		$this->assertStringContainsString( 'Public reason', $feed );
+		$this->assertStringNotContainsString( 'Secret move', $feed, 'feed of the recent changes' );
+
+		$lists = [
+			'list=logevents' => [ 'list' => 'logevents', 'leprop' => 'title|type|details|comment' ],
+			'list=recentchanges' => [ 'list' => 'recentchanges', 'rcprop' => 'title|loginfo|comment' ],
+		];
+		foreach ( $lists as $name => $params ) {
+			$data = $this->runApiRequest( [ 'action' => 'query' ] + $params, $anon );
+			$json = json_encode( $data );
+			$this->assertStringContainsString( 'Public reason', $json, $name );
+			$this->assertStringNotContainsString( 'Secret move', $json, $name );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $json, $name );
+		}
+	}
+
+	/**
+	 * Delete a page as a sysop.
+	 *
+	 * @param Title $title
+	 * @param string $reason
+	 */
+	private function deleteTestPage( Title $title, string $reason ): void {
+		$page = $this->getServiceContainer()->getWikiPageFactory()->newFromTitle( $title );
+		$status = $this->getServiceContainer()->getDeletePageFactory()
+			->newDeletePage( $page, $this->getTestSysop()->getUser() )
+			->deleteUnsafe( $reason );
+		$this->assertTrue( $status->isOK(), 'The page should be deleted' );
+		SMWCallableUpdate::releasePendingUpdates();
+		DeferredUpdates::doUpdates();
+		TestableSemanticACL::resetPermissionCache();
+	}
+
+	/**
+	 * Whether the anonymous user can see things about a title: checked the
+	 * way the lists of changes do.
+	 */
+	private function anonCanSee( Title $title ): bool {
+		TestableSemanticACL::resetPermissionCache();
+		return TestableSemanticACL::checkPermission( $title, 'read', $this->getAnonUser(), false );
+	}
+
+	/**
+	 * The restrictions of a page are removed from the store when the page is
+	 * deleted, while the log entries about it remain, with its title and the
+	 * reason of its deletion: they must stay hidden, the restrictions being
+	 * read from the last deleted revision of the page.
+	 */
+	public function testDeletedRestrictedPageStaysHidden(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$this->deleteTestPage( $publicTitle, 'Public reason' );
+		$this->deleteTestPage( $restrictedTitle, 'Secret reason' );
+		$anon = $this->getAnonUser();
+
+		$this->assertTrue( $this->anonCanSee( $publicTitle ) );
+		$this->assertFalse( $this->anonCanSee( $restrictedTitle ) );
+		$this->assertTrue(
+			TestableSemanticACL::checkPermission( $restrictedTitle, 'read', $this->getTestUser()->getUser(), false ),
+			'A user who could read the page still sees things about it'
+		);
+
+		$pages = [
+			'Special:Log' => $this->renderSpecialPage( 'Log', null, $anon ),
+			'Special:RecentChanges' => $this->renderSpecialPage( 'Recentchanges', null, $anon, [
+				'days' => 1, 'limit' => 50,
+			] ),
+			'list=logevents' => json_encode( $this->runApiRequest( [
+				'action' => 'query', 'list' => 'logevents', 'leprop' => 'title|type|comment',
+			], $anon ) ),
+			'feed of the recent changes' => json_encode( array_map( 'get_object_vars', $this->runApiFeedRequest(
+				[ 'action' => 'feedrecentchanges', 'days' => 1, 'limit' => 50 ],
+				$anon
+			) ) ),
+		];
+		foreach ( $pages as $page => $html ) {
+			$this->assertStringContainsString( 'Public reason', $html, $page );
+			$this->assertStringNotContainsString( 'Secret reason', $html, $page );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html, $page );
+		}
+	}
+
+	/**
+	 * Restrictions are mostly set through templates: those of a deleted page
+	 * must be found when a template it used sets them, including a template
+	 * anonymous users cannot read, and one deleted since.
+	 */
+	public function testDeletedPageRestrictedByTemplateStaysHidden(): void {
+		$prefix = 'SemanticACLTest_' . __FUNCTION__;
+		$template = Title::newFromText( $prefix . '_Protection', NS_TEMPLATE );
+		$restrictedTemplate = Title::newFromText( $prefix . '_RestrictedProtection', NS_TEMPLATE );
+		$deletedTemplate = Title::newFromText( $prefix . '_DeletedProtection', NS_TEMPLATE );
+		$this->createPage( $template, '<includeonly>[[Visible to::{{{1|users}}}]]</includeonly>' );
+		$this->createPage( $restrictedTemplate,
+			'<includeonly>[[Visible to::users]]</includeonly><noinclude>[[Visible to::users]]</noinclude>' );
+		$this->createPage( $deletedTemplate, '<includeonly>[[Visible to::users]]</includeonly>' );
+
+		$titles = [];
+		foreach ( [
+			'Template' => '{{' . $template->getText() . '}} Members only.',
+			'TemplateParameter' => '{{' . $template->getText() . '|users}} Members only.',
+			'RestrictedTemplate' => '{{' . $restrictedTemplate->getText() . '}} Members only.',
+			'DeletedTemplate' => '{{' . $deletedTemplate->getText() . '}} Members only.',
+			'Set' => '{{#set:Visible to=users}} Members only.',
+			'PublicTemplate' => '{{' . $template->getText() . '|public}} Public content.',
+			'Plain' => 'Public content.',
+		] as $name => $wikitext ) {
+			$titles[$name] = Title::newFromText( $prefix . '_' . $name );
+			$this->createPage( $titles[$name], $wikitext );
+		}
+		$this->assertFalse( $this->anonCanSee( $titles['DeletedTemplate'] ), 'Restricted before the deletions' );
+
+		foreach ( $titles as $title ) {
+			$this->deleteTestPage( $title, 'Reason' );
+		}
+		$this->deleteTestPage( $deletedTemplate, 'Reason' );
+
+		foreach ( [ 'Template', 'TemplateParameter', 'RestrictedTemplate', 'DeletedTemplate', 'Set' ] as $name ) {
+			$this->assertFalse( $this->anonCanSee( $titles[$name] ), $name );
+		}
+		foreach ( [ 'PublicTemplate', 'Plain' ] as $name ) {
+			$this->assertTrue( $this->anonCanSee( $titles[$name] ), $name );
+		}
+	}
+
+	/**
+	 * The subpages of a page cascading its permissions stay hidden once the
+	 * whole tree is deleted, but a deleted parent does not restrict a
+	 * subpage that still exists. A deleted title can be created again.
+	 */
+	public function testDeletedCascadingParent(): void {
+		$parent = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ );
+		$deletedChild = Title::newFromText( $parent->getText() . '/Deleted' );
+		$liveChild = Title::newFromText( $parent->getText() . '/Live' );
+		$this->createPage( $parent, '[[Visible to::users]] [[Cascade permissions to subpages::true]]' );
+		$this->createPage( $deletedChild, 'Members only.' );
+		$this->createPage( $liveChild, 'Was members only.' );
+		$this->assertFalse( $this->anonCanSee( $deletedChild ), 'Restricted before the deletions' );
+
+		$this->deleteTestPage( $deletedChild, 'Reason' );
+		$this->deleteTestPage( $parent, 'Reason' );
+
+		$this->assertFalse( $this->anonCanSee( $parent ) );
+		$this->assertFalse( $this->anonCanSee( $deletedChild ) );
+		$this->assertTrue( $this->anonCanSee( $liveChild ) );
+
+		$result = true;
+		TestableSemanticACL::onGetUserPermissionsErrors( $parent, $this->getAnonUser(), 'edit', $result );
+		$this->assertTrue( $result, 'A deleted title can be created again' );
+	}
+
+	/**
+	 * The restrictions of a deleted page hide what is listed about it, not
+	 * its title: it can be viewed, the lines of its deletion log being
+	 * hidden, and created again by anyone allowed to create pages, through
+	 * the interface too, which checks the right to read a title first.
+	 */
+	public function testDeletedRestrictedTitleCanBeViewedAndCreatedAgain(): void {
+		$prefix = 'SemanticACLTest_' . __FUNCTION__;
+		$publicTitle = Title::newFromText( $prefix . '_Public' );
+		$restrictedTitle = Title::newFromText( $prefix . '_Restricted' );
+		$this->createPage( $publicTitle, 'Public content.' );
+		$this->createPage( $restrictedTitle, '[[Visible to::whitelist]] [[Visible to group::sysop]] Secret content.' );
+		$this->deleteTestPage( $publicTitle, 'Public reason' );
+		$this->deleteTestPage( $restrictedTitle, 'Secret reason' );
+		// A registered user, not on the whitelist of the deleted page.
+		$user = $this->getTestUser()->getUser();
+
+		$this->assertFalse(
+			TestableSemanticACL::checkPermission( $restrictedTitle, 'read', $user, false ),
+			'What is listed about the deleted page stays hidden'
+		);
+		foreach ( [ 'read', 'edit', 'create' ] as $action ) {
+			$result = true;
+			TestableSemanticACL::onGetUserPermissionsErrors( $restrictedTitle, $user, $action, $result );
+			$this->assertTrue( $result, "The title of the deleted page is open to '$action'" );
+		}
+
+		// The view of a title with no page shows its deletion log.
+		// Other extensions may add to the output of a page, which is not tested here.
+		$this->clearHook( 'OutputPageParserOutput' );
+		$views = [];
+		foreach ( [ 'public' => $publicTitle, 'restricted' => $restrictedTitle ] as $name => $title ) {
+			RequestContext::getMain()->setUser( $user );
+			$context = new DerivativeContext( RequestContext::getMain() );
+			$context->setRequest( new FauxRequest() );
+			$context->setUser( $user );
+			$context->setTitle( $title );
+			$context->setOutput( new OutputPage( $context ) );
+			$this->enableBaseClassAcl();
+			try {
+				Article::newFromTitle( $title, $context )->view();
+			} finally {
+				$this->disableBaseClassAcl();
+			}
+			$views[$name] = $context->getOutput()->getHTML();
+		}
+		$this->assertStringContainsString( 'Public reason', $views['public'] );
+		$this->assertStringNotContainsString( 'Secret reason', $views['restricted'] );
+	}
+
+	/**
+	 * What the lists of changes, the logs, the API and the feeds show to the
+	 * anonymous user.
+	 *
+	 * @param string $contributor The user whose contributions are listed.
+	 * @param array $rcParams Extra parameters for the recent changes.
+	 * @return string[] The output of each, by name.
+	 */
+	private function renderChangesForAnon( string $contributor, array $rcParams = [] ): array {
+		$anon = $this->getAnonUser();
+		$out = [];
+		foreach ( [ 'one line per change' => 0, 'grouped' => 1 ] as $mode => $enhanced ) {
+			$out["Special:RecentChanges, $mode"] = $this->renderSpecialPage( 'Recentchanges', null, $anon, [
+				'enhanced' => $enhanced, 'days' => 1, 'limit' => 50,
+			] + $rcParams );
+		}
+		$out['Special:NewPages'] = $this->renderSpecialPage( 'Newpages', null, $anon );
+		$out['Special:Log'] = $this->renderSpecialPage( 'Log', null, $anon );
+		$out['Special:Contributions'] = $this->renderContributions( $contributor, $anon );
+		$out['list=recentchanges'] = json_encode( $this->runApiRequest( [
+			'action' => 'query', 'list' => 'recentchanges', 'rcprop' => 'title|ids|comment|loginfo',
+			'rctype' => 'edit|new|log|categorize',
+		], $anon ) );
+		$out['list=recentchanges without ids'] = json_encode( $this->runApiRequest( [
+			'action' => 'query', 'list' => 'recentchanges', 'rcprop' => 'title|comment',
+			'rctype' => 'edit|new|log|categorize',
+		], $anon ) );
+		$out['list=logevents'] = json_encode( $this->runApiRequest( [
+			'action' => 'query', 'list' => 'logevents', 'leprop' => 'title|type|details|comment',
+		], $anon ) );
+		$out['feed of the recent changes'] = json_encode( array_map( 'get_object_vars', $this->runApiFeedRequest(
+			[ 'action' => 'feedrecentchanges', 'days' => 1, 'limit' => 50 ] + $rcParams,
+			$anon
+		) ) );
+
+		ob_start();
+		try {
+			$this->renderSpecialPage( 'Newpages', null, $anon, [ 'feed' => 'atom' ] );
+		} finally {
+			$out['feed of the new pages'] = ob_get_clean();
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Changes, log entries and feed items keep the title a page had when
+	 * they were made. Once a restricted page is moved, its former title is
+	 * nothing, or a redirect, that anyone can read: nothing about the page
+	 * must show under that title.
+	 */
+	public function testMovedRestrictedPageStaysHidden(): void {
+		// Tagging the redirect created below fails in the test database
+		// ("record has changed since last read" on the tag counters).
+		$this->overrideConfigValue( 'SoftwareTags', [] );
+		$editor = $this->getMutableTestUser()->getUser();
+		$oldTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_OldName' );
+		$newTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_NewName' );
+		$publicTitle = Title::newFromText( 'SemanticACLTest_' . __FUNCTION__ . '_Public' );
+		$this->createPage( $publicTitle, '[[Visible to::public]] Public content.', 'Public summary', $editor );
+		$this->createPage( $oldTitle, '[[Visible to::users]] Members only.', 'Secret summary', $editor );
+		$status = $this->getServiceContainer()->getMovePageFactory()->newMovePage( $oldTitle, $newTitle )
+			->move( $this->getTestSysop()->getUser(), 'Secret move', false );
+		$this->assertTrue( $status->isOK(), 'The page should be moved' );
+		SMWCallableUpdate::releasePendingUpdates();
+		DeferredUpdates::doUpdates();
+
+		$needles = [ 'Secret summary', 'Secret move', 'NewName', 'OldName', 'Members only' ];
+		$states = [
+			'former title left empty' => static function () {
+			},
+			'former title turned into a redirect' => function () use ( $oldTitle, $newTitle, $editor ) {
+				$redirect = '#REDIRECT [[' . $newTitle->getPrefixedText() . ']]';
+				$this->createPage( $oldTitle, $redirect, 'Redirect', $editor );
+			},
+		];
+		foreach ( $states as $state => $setUp ) {
+			$setUp();
+			TestableSemanticACL::resetPermissionCache();
+
+			foreach ( $this->renderChangesForAnon( $editor->getName() ) as $name => $text ) {
+				if ( $name !== 'Special:Log' && !str_starts_with( $name, 'list=logevents' ) ) {
+					$this->assertStringContainsString( 'Public', $text, "$state, $name" );
+				}
+				foreach ( $needles as $needle ) {
+					$this->assertStringNotContainsString( $needle, $text, "$state, $name" );
+				}
+			}
+		}
+	}
+
+	/**
+	 * A change of category membership is recorded as a change to the
+	 * category, with a comment naming the page added to it: it must be left
+	 * out when that page cannot be read.
+	 */
+	public function testCategorizationOfRestrictedPageHidden(): void {
+		$this->overrideConfigValue( 'RCWatchCategoryMembership', true );
+		$editor = $this->getMutableTestUser()->getUser();
+		$prefix = 'SemanticACLTest_' . __FUNCTION__;
+		$publicTitle = Title::newFromText( $prefix . '_Public' );
+		$restrictedTitle = Title::newFromText( $prefix . '_Restricted' );
+		$this->createPage( $publicTitle,
+			"[[Visible to::public]] Public content. [[Category:{$prefix}_Category]]", 'Public summary', $editor );
+		$this->createPage( $restrictedTitle,
+			"[[Visible to::users]] Members only. [[Category:{$prefix}_Category]]", 'Secret summary', $editor );
+		$this->runJobs( [ 'minJobs' => 0 ] );
+
+		$sysopView = json_encode( $this->runApiRequest( [
+			'action' => 'query', 'list' => 'recentchanges', 'rcprop' => 'title|comment', 'rctype' => 'categorize',
+		], $this->getTestSysop()->getUser() ) );
+		$this->assertStringContainsString(
+			$restrictedTitle->getPrefixedText(), $sysopView, 'The change should be recorded'
+		);
+
+		$outputs = $this->renderChangesForAnon( $editor->getName(), [ 'hidecategorization' => 0 ] );
+		foreach ( $outputs as $name => $text ) {
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $text, $name );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedDBkey(), $text, $name );
+		}
+		$this->assertStringContainsString(
+			'[[:' . $publicTitle->getPrefixedText() . ']]',
+			json_decode( $outputs['list=recentchanges'], true )['query']['recentchanges'][0]['comment'] ?? '',
+			'The change of a readable page is kept where the page can be told'
+		);
+	}
+
+	/**
+	 * The hooks of Special:Log and Special:NewPages cannot drop a line: the
+	 * line of a page the viewer cannot read is emptied and hidden with a
+	 * class, in valid HTML.
+	 */
+	public function testHiddenLinesAreEmptyAndStyled(): void {
+		[ , $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$this->addLogEntry( 'delete', 'delete', $restrictedTitle, 'Secret reason' );
+
+		$this->assertNotNull(
+			$this->getServiceContainer()->getResourceLoader()->getModule( 'ext.semanticacl.styles' ),
+			'The styles hiding the lines should be registered'
+		);
+
+		foreach ( [ 'Log', 'Newpages' ] as $name ) {
+			$html = $this->renderSpecialPage( $name, null, $this->getAnonUser() );
+
+			$this->assertStringContainsString( '<li class="sacl-hidden-line">', $html, $name );
+			$this->assertDoesNotMatchRegularExpression(
+				'!<li>\s*(</span>)?\s*</li>!', $html, "$name: visible empty line"
+			);
+			preg_match_all( '!<li class="sacl-hidden-line">(.*?)</li>!s', $html, $lines );
+			foreach ( $lines[1] as $line ) {
+				$this->assertContains( $line, [ '', '<span></span>' ], "$name: content of a hidden line" );
+			}
+		}
+	}
+
+	/**
+	 * The list of the grouped mode is the one of SemanticACL, the list of
+	 * the default mode the one of MediaWiki, both filtered.
+	 */
+	public function testChangesListFollowsRequestedMode(): void {
+		$user = $this->getTestUser()->getUser();
+		$lists = [];
+		foreach ( [ 0, 1 ] as $enhanced ) {
+			$this->setRequest( new FauxRequest( [ 'enhanced' => $enhanced ] ) );
+			RequestContext::getMain()->setUser( $user );
+			$lists[$enhanced] = \MediaWiki\RecentChanges\ChangesList::newFromContext( RequestContext::getMain() );
+		}
+
+		$this->assertSame( \MediaWiki\RecentChanges\OldChangesList::class, get_class( $lists[0] ) );
+		$this->assertSame(
+			\MediaWiki\Extension\SemanticACL\SemanticACLEnhancedChangesList::class,
+			get_class( $lists[1] )
+		);
+	}
+
+	/**
+	 * Special:NewPages shows the title of each new page and the summary of
+	 * its creation: the lines about a page the viewer cannot read must be
+	 * hidden.
+	 */
+	public function testNewPagesOmitRestrictedPageForAnonymous(): void {
+		[ , $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+
+		$html = $this->renderSpecialPage( 'Newpages', null, $this->getAnonUser() );
+
+		$this->assertStringContainsString( $publicTitle->getPrefixedText(), $html );
+		$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $html );
+		$this->assertStringNotContainsString( 'Secret summary', $html );
+
+		$html = $this->renderSpecialPage( 'Newpages', null, $this->getTestUser()->getUser() );
+		$this->assertStringContainsString( 'Secret summary', $html, 'A user allowed to read the page still sees it' );
+	}
+
+	/**
+	 * The feeds are printed item by item without any hook: SemanticACL
+	 * replaces the classes printing them, unless the wiki or another
+	 * extension set its own.
+	 */
+	public function testFeedClassesReplaced(): void {
+		$feedClasses = $this->getServiceContainer()->getMainConfig()->get( 'FeedClasses' );
+
+		$this->assertSame( \MediaWiki\Extension\SemanticACL\SemanticACLRSSFeed::class, $feedClasses['rss'] );
+		$this->assertSame( \MediaWiki\Extension\SemanticACL\SemanticACLAtomFeed::class, $feedClasses['atom'] );
+
+		$backup = $GLOBALS['wgFeedClasses'];
+		try {
+			$GLOBALS['wgFeedClasses'] = [ 'rss' => 'OtherRSSFeed', 'atom' => \MediaWiki\Feed\AtomFeed::class ];
+			SemanticACL::onRegistration();
+			$this->assertSame(
+				[ 'rss' => 'OtherRSSFeed', 'atom' => \MediaWiki\Extension\SemanticACL\SemanticACLAtomFeed::class ],
+				$GLOBALS['wgFeedClasses'],
+				'Only the classes of MediaWiki should be replaced'
+			);
+		} finally {
+			$GLOBALS['wgFeedClasses'] = $backup;
+		}
+	}
+
+	/**
+	 * Each item of the feed of Special:NewPages holds the whole wikitext of
+	 * the new page, and MediaWiki does not check whether the reader can read
+	 * it: the items about pages the reader cannot read must be left out.
+	 */
+	public function testNewPagesFeedOmitsRestrictedPageForAnonymous(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+
+		foreach ( [ 'atom', 'rss' ] as $format ) {
+			ob_start();
+			try {
+				$this->renderSpecialPage( 'Newpages', null, $this->getAnonUser(), [ 'feed' => $format ] );
+			} finally {
+				$feed = ob_get_clean();
+			}
+
+			$this->assertStringContainsString( $publicTitle->getPrefixedText(), $feed, $format );
+			$this->assertStringContainsString( 'Public content.', $feed, $format );
+			$this->assertStringNotContainsString( $restrictedTitle->getPrefixedText(), $feed, $format );
+			$this->assertStringNotContainsString( 'Members only.', $feed, $format );
+		}
+	}
+
+	/**
+	 * The feed of Special:RecentChanges (action=feedrecentchanges, which its
+	 * ?feed= URL redirects to) leaves out the diff of a page the reader cannot
+	 * read, but not its title and the summary: such items must be left out.
+	 */
+	public function testRecentChangesFeedOmitsRestrictedPageForAnonymous(): void {
+		[ , $publicTitle, $restrictedTitle ] = $this->createContributions( __FUNCTION__ );
+
+		$items = $this->runApiFeedRequest(
+			[ 'action' => 'feedrecentchanges', 'days' => 1, 'limit' => 50 ],
+			$this->getAnonUser()
+		);
+		$titles = array_map( static fn ( $item ) => $item->title, $items );
+
+		$this->assertContains( $publicTitle->getPrefixedText(), $titles );
+		$this->assertNotContains( $restrictedTitle->getPrefixedText(), $titles );
+		$this->assertStringNotContainsString( 'Secret summary', json_encode( array_map( 'get_object_vars', $items ) ) );
+	}
+
+	/**
+	 * Run a feed module of the API.
+	 *
+	 * @param array $params
+	 * @param \MediaWiki\User\User $user
+	 * @return \MediaWiki\Feed\FeedItem[]
+	 */
+	private function runApiFeedRequest( array $params, $user ): array {
+		RequestContext::getMain()->setUser( $user );
+		$context = new DerivativeContext( RequestContext::getMain() );
+		$context->setRequest( new FauxRequest( $params ) );
+		$context->setUser( $user );
+		$this->clearHook( 'ApiCheckCanExecute' );
+
+		$this->enableBaseClassAcl();
+		try {
+			$main = new ApiMain( $context );
+			$main->execute();
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+
+		return $main->getResult()->getResultData( [ '_feeditems' ] ) ?? [];
+	}
+
+	/**
+	 * Build a contributions line added by StructuredDiscussions (Flow) for a
+	 * post on the board of a page.
+	 */
+	private function makeFlowContributionRow( Title $board ): object {
+		if ( !class_exists( \Flow\Formatter\FormatterRow::class ) ) {
+			$this->markTestSkipped( 'StructuredDiscussions (Flow) is not installed' );
+		}
+		$workflow = $this->createMock( \Flow\Model\Workflow::class );
+		$workflow->method( 'getOwnerTitle' )->willReturn( $board );
+		$row = new \Flow\Formatter\FormatterRow();
+		$row->workflow = $workflow;
+
+		return $row;
+	}
+
+	/**
+	 * The lines StructuredDiscussions adds to Special:Contributions (the
+	 * title of a topic and the board it is on) must be hidden when the board
+	 * cannot be read, as must the items it adds to the contributions feed.
+	 */
+	public function testFlowContributionsHiddenForAnonymous(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$anon = $this->getAnonUser();
+		$context = new DerivativeContext( RequestContext::getMain() );
+		$context->setUser( $anon );
+		$pager = $this->createMock( \MediaWiki\Pager\ContributionsPager::class );
+		$pager->method( 'getUser' )->willReturn( $anon );
+
+		foreach ( [ $publicTitle, $restrictedTitle ] as $title ) {
+			$row = $this->makeFlowContributionRow( $title );
+			$ret = 'Secret topic';
+			$classes = [ 'mw-flow-contribution' ];
+			$attribs = [ 'data-x' => 'y' ];
+			TestableSemanticACL::onContributionsLineEnding( $pager, $ret, $row, $classes, $attribs );
+			$feedItem = new \MediaWiki\Feed\FeedItem( 'Secret topic', '', '' );
+			$keep = TestableSemanticACL::onApiFeedContributions__feedItem( $row, $context, $feedItem );
+
+			if ( $title === $publicTitle ) {
+				$this->assertSame( 'Secret topic', $ret, 'A line about a readable board should be kept' );
+				$this->assertTrue( $keep );
+				$this->assertNotNull( $feedItem );
+			} else {
+				$this->assertSame( [ '', [], [] ], [ $ret, $classes, $attribs ] );
+				$this->assertFalse( $keep );
+				$this->assertNull( $feedItem );
+			}
 		}
 	}
 
@@ -2663,7 +3618,6 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 		// resets services, which breaks SMW indexing mid-test).
 		$request = new FauxRequest();
 		$ipRef = new \ReflectionProperty( \MediaWiki\Request\WebRequest::class, 'ip' );
-		$ipRef->setAccessible( true );
 		$ipRef->setValue( $request, '192.168.1.100' );
 		RequestContext::getMain()->setRequest( $request );
 		RequestContext::getMain()->setUser( $this->getAnonUser() );
@@ -2763,5 +3717,234 @@ class SemanticACLIntegrationTest extends MediaWikiIntegrationTestCase {
 
 		$this->assertTrue( $hookResult );
 		$this->assertFalse( $bad );
+	}
+
+	/**
+	 * The API titles the entries about a page of a namespace that does not
+	 * exist any more (of an extension since removed) Special:Badtitle/…:
+	 * nothing restricts such a page, its entries must be kept.
+	 */
+	public function testApiKeepsEntriesAboutPagesOfUnknownNamespace(): void {
+		$target = Title::makeTitle( 5550, 'SemanticACLTest_' . __FUNCTION__ );
+		$this->addLogEntry( 'delete', 'delete', $target, 'Unknown namespace reason' );
+
+		$users = [ 'anonymous user' => $this->getAnonUser(), 'sysop' => $this->getTestSysop()->getUser() ];
+		foreach ( $users as $name => $user ) {
+			$data = $this->runApiRequest( [
+				'action' => 'query', 'list' => 'logevents', 'leprop' => 'title|type|comment', 'lelimit' => 50,
+			], $user );
+			$this->assertStringContainsString( 'Unknown namespace reason', json_encode( $data ), $name );
+		}
+	}
+
+	// --- Special:EditTags tests ---
+
+	/**
+	 * Special:EditTags lists the revisions or the log entries whose ids it
+	 * is given, with the title of their page and their summary or reason, to
+	 * any user allowed to change tags, without checking the right to read
+	 * the page: it must be refused for a page the user cannot read.
+	 */
+	public function testEditTagsRefusedForRestrictedPage(): void {
+		$hooks = json_decode( file_get_contents( __DIR__ . '/../../../extension.json' ), true )['Hooks'];
+		$this->assertSame(
+			SemanticACL::class . '::onSpecialPageBeforeExecute',
+			$hooks['SpecialPageBeforeExecute'] ?? null,
+			'The hook is registered'
+		);
+		// Only the hook of SemanticACL: the wiki may restrict special pages on its own.
+		$this->setTemporaryHook( 'SpecialPageBeforeExecute', SemanticACL::class . '::onSpecialPageBeforeExecute' );
+
+		$prefix = 'SemanticACLTest_' . __FUNCTION__;
+		$publicTitle = Title::newFromText( $prefix . '_Public' );
+		$restrictedTitle = Title::newFromText( $prefix . '_Restricted' );
+		$this->createPage( $publicTitle, 'Public content.', 'Public summary' );
+		$this->createPage(
+			$restrictedTitle, '[[Visible to::whitelist]] [[Visible to group::sysop]] Secret content.', 'Secret summary'
+		);
+		$this->addLogEntry( 'delete', 'delete', $publicTitle, 'Public reason' );
+		$this->addLogEntry( 'delete', 'delete', $restrictedTitle, 'Secret reason' );
+		$logId = fn ( Title $title ) => (int)$this->getDb()->newSelectQueryBuilder()
+			->select( 'MAX(log_id)' )->from( 'logging' )
+			->where( [ 'log_namespace' => $title->getNamespace(), 'log_title' => $title->getDBkey() ] )
+			->caller( __METHOD__ )->fetchField();
+		$publicRevision = $publicTitle->getLatestRevID( \Wikimedia\Rdbms\IDBAccessObject::READ_LATEST );
+		$restrictedRevision = $restrictedTitle->getLatestRevID( \Wikimedia\Rdbms\IDBAccessObject::READ_LATEST );
+
+		// A registered user, allowed to change tags but not to read the restricted page.
+		$user = $this->getTestUser()->getUser();
+		$sysop = $this->getTestSysop()->getUser();
+		$render = function ( array $params, $viewer ): ?string {
+			try {
+				return $this->renderSpecialPage( 'EditTags', null, $viewer, $params, true );
+			} catch ( PermissionsError $e ) {
+				return null;
+			}
+		};
+
+		$this->assertStringContainsString(
+			'Public summary', (string)$render( [ 'type' => 'revision', 'ids' => $publicRevision ], $user )
+		);
+		$this->assertNull( $render( [ 'type' => 'revision', 'ids' => $restrictedRevision ], $user ), 'A revision' );
+		$this->assertNull(
+			$render( [ 'ids' => "$publicRevision,$restrictedRevision" ], $user ), 'Several revisions, the type left out'
+		);
+		$this->assertNull(
+			$render( [ 'type' => 'revision', 'ids' => [ $restrictedRevision => 1 ] ], $user ),
+			'Revisions given as an array'
+		);
+		$this->assertNull(
+			$render( [ 'type' => 'revision', 'ids' => $restrictedRevision . 'x' ], $user ),
+			'An id followed by something'
+		);
+		$this->assertStringContainsString(
+			'Secret summary', (string)$render( [ 'type' => 'revision', 'ids' => $restrictedRevision ], $sysop )
+		);
+
+		$this->assertStringContainsString(
+			'Public reason', (string)$render( [ 'type' => 'logging', 'ids' => $logId( $publicTitle ) ], $user )
+		);
+		foreach ( [ 'logging', 'logentry' ] as $type ) {
+			$this->assertNull( $render( [ 'type' => $type, 'ids' => $logId( $restrictedTitle ) ], $user ), $type );
+		}
+	}
+
+	// --- REST API (rest.php) tests ---
+
+	/**
+	 * Execute a request of the REST API as a user, as rest.php would.
+	 *
+	 * @param array $params Parameters of the RequestData constructor, "path"
+	 *   standing for the URI, relative to the root of the REST API.
+	 * @param \MediaWiki\User\User $user
+	 * @return array Status and body of the response.
+	 */
+	private function runRestRequest( array $params, $user ): array {
+		// The path is given relative to the root of the REST API.
+		$params['uri'] = new \GuzzleHttp\Psr7\Uri(
+			$this->getServiceContainer()->getMainConfig()->get( 'RestPath' ) . $params['path']
+		);
+		unset( $params['path'] );
+		$request = new \MediaWiki\Rest\RequestData( $params );
+
+		// Only the hook of SemanticACL: the wiki may restrict rest.php on its own.
+		$this->setTemporaryHook( 'RestCheckCanExecute', SemanticACL::class . '::onRestCheckCanExecute' );
+
+		$context = RequestContext::getMain();
+		$context->setUser( $user );
+		$responseFactory = new \MediaWiki\Rest\ResponseFactory( [] );
+		$router = \MediaWiki\Rest\EntryPoint::createRouter(
+			$this->getServiceContainer(),
+			$context,
+			$request,
+			$responseFactory,
+			new \MediaWiki\Rest\CorsUtils(
+				new \MediaWiki\Config\ServiceOptions(
+					\MediaWiki\Rest\CorsUtils::CONSTRUCTOR_OPTIONS,
+					$this->getServiceContainer()->getMainConfig()
+				),
+				$responseFactory,
+				$user
+			)
+		);
+		TestableSemanticACL::resetPermissionCache();
+		$response = $router->execute( $request );
+
+		return [ $response->getStatusCode(), (string)$response->getBody() ];
+	}
+
+	/**
+	 * The legacy routes of Parsoid (/{domain}/v3/...) check no right: they
+	 * must not serve a restricted page, named by its title or by the id of
+	 * one of its revisions, given in the path or in the body, whatever the
+	 * title given with it.
+	 */
+	public function testRestLegacyParsoidRoutesRefuseRestrictedPage(): void {
+		// The requests are run with this hook only, see runRestRequest().
+		$extension = json_decode( file_get_contents( __DIR__ . '/../../../extension.json' ), true );
+		$this->assertSame(
+			'MediaWiki\\Extension\\SemanticACL\\SemanticACL::onRestCheckCanExecute',
+			$extension['Hooks']['RestCheckCanExecute'] ?? null
+		);
+
+		$this->overrideConfigValue( 'RestAPIAdditionalRouteFiles', [
+			MW_INSTALL_PATH . '/vendor/wikimedia/parsoid/extension/restRoutes.json',
+		] );
+		$domain = parse_url( $this->getServiceContainer()->getMainConfig()->get( 'Server' ), PHP_URL_HOST );
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$restrictedRevision = $restrictedTitle->getLatestRevID();
+		$public = rawurlencode( $publicTitle->getPrefixedDBkey() );
+		$restricted = rawurlencode( $restrictedTitle->getPrefixedDBkey() );
+		$anon = $this->getAnonUser();
+
+		$this->enableBaseClassAcl();
+		try {
+			[ $status, $body ] = $this->runRestRequest(
+				[ 'path' => "/$domain/v3/page/wikitext/$public" ], $anon );
+			$this->assertSame( 200, $status, 'A public page is served' );
+			$this->assertStringContainsString( 'Public content.', $body );
+
+			$requests = [
+				'title in the path' => [ 'path' => "/$domain/v3/page/wikitext/$restricted" ],
+				'revision in the path' => [ 'path' => "/$domain/v3/page/wikitext/$public/$restrictedRevision" ],
+				'revision in the path with trailing text' => [
+					'path' => "/$domain/v3/page/html/$public/{$restrictedRevision}x",
+				],
+				'revision in the body' => [
+					'path' => "/$domain/v3/transform/wikitext/to/html/$public",
+					'method' => 'POST',
+					'headers' => [ 'Content-Type' => 'application/json' ],
+					'bodyContents' => json_encode( [ 'original' => [ 'revid' => $restrictedRevision ] ] ),
+				],
+				'title in the body' => [
+					'path' => "/$domain/v3/transform/wikitext/to/html",
+					'method' => 'POST',
+					// Without wikitext, the current one of the page is converted.
+					'postParams' => [ 'original' => [ 'title' => $restrictedTitle->getPrefixedText() ] ],
+					'headers' => [ 'Content-Type' => 'application/x-www-form-urlencoded' ],
+				],
+			];
+			foreach ( $requests as $name => $params ) {
+				[ $status, $body ] = $this->runRestRequest( $params, $anon );
+				$this->assertSame( 403, $status, "Refused: $name" );
+				$this->assertStringNotContainsString( 'Members only', $body, $name );
+			}
+
+			[ $status, $body ] = $this->runRestRequest(
+				[ 'path' => "/$domain/v3/page/wikitext/$restricted" ],
+				$this->getMutableTestUser()->getUser()
+			);
+			$this->assertSame( 200, $status, 'A registered user reads the page' );
+			$this->assertStringContainsString( 'Members only', $body );
+		} finally {
+			$this->disableBaseClassAcl();
+		}
+	}
+
+	/**
+	 * The routes of MediaWiki check the right to read the page themselves;
+	 * the hook must not refuse what they serve to a user allowed to read it,
+	 * nor the routes naming no page.
+	 */
+	public function testRestCoreRoutesStillServed(): void {
+		[ $publicTitle, $restrictedTitle ] = $this->createPublicAndRestrictedPages( __FUNCTION__ );
+		$public = rawurlencode( $publicTitle->getPrefixedDBkey() );
+		$restricted = rawurlencode( $restrictedTitle->getPrefixedDBkey() );
+
+		$this->enableBaseClassAcl();
+		try {
+			[ $status ] = $this->runRestRequest( [ 'path' => "/v1/page/$public" ], $this->getAnonUser() );
+			$this->assertSame( 200, $status );
+			[ $status ] = $this->runRestRequest( [ 'path' => "/v1/page/$restricted" ], $this->getAnonUser() );
+			$this->assertSame( 403, $status );
+			[ $status ] = $this->runRestRequest(
+				[ 'path' => "/v1/page/$restricted" ], $this->getMutableTestUser()->getUser() );
+			$this->assertSame( 200, $status );
+			[ $status ] = $this->runRestRequest(
+				[ 'path' => '/v1/search/page', 'queryParams' => [ 'q' => 'x' ] ], $this->getAnonUser() );
+			$this->assertSame( 200, $status );
+		} finally {
+			$this->disableBaseClassAcl();
+		}
 	}
 }
