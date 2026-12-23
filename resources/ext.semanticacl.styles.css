@@ -1,0 +1,5 @@
+/* A line of a list (Special:Log, Special:NewPages) about a page the user
+   cannot read: its content was removed, see SemanticACL::hideLine(). */
+.sacl-hidden-line {
+	display: none;
+}

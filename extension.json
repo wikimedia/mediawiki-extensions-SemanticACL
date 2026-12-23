@@ -1,6 +1,6 @@
 {
 	"name": "SemanticACL",
-	"version": "0.6.0",
+	"version": "0.7.0",
 	"author": [
 		"[https://wikimedi.ca/wiki/Utilisateur:Antoine_Mercier-Linteau Antoine Mercier-Linteau]",
 		"Andrew Garrett"
@@ -10,7 +10,7 @@
 	"license-name": "GPL-2.0-or-later",
 	"type": "semantic",
 	"requires": {
-		"MediaWiki": ">= 1.43.0",
+		"MediaWiki": ">= 1.44.0",
 		"extensions": {
 			"SemanticMediaWiki": "> 5.0"
 		}
@@ -25,7 +25,20 @@
 		}
 	},
 	"AutoloadClasses": {
-		"MediaWiki\\Extension\\SemanticACL\\SemanticACL": "SemanticACL.class.php"
+		"MediaWiki\\Extension\\SemanticACL\\SemanticACL": "SemanticACL.class.php",
+		"MediaWiki\\Extension\\SemanticACL\\SemanticACLAtomFeed": "includes/SemanticACLAtomFeed.php",
+		"MediaWiki\\Extension\\SemanticACL\\SemanticACLRSSFeed": "includes/SemanticACLRSSFeed.php",
+		"MediaWiki\\Extension\\SemanticACL\\SemanticACLEnhancedChangesList": "includes/SemanticACLEnhancedChangesList.php"
+	},
+	"callback": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onRegistration",
+	"ResourceFileModulePaths": {
+		"localBasePath": "resources",
+		"remoteExtPath": "SemanticACL/resources"
+	},
+	"ResourceModules": {
+		"ext.semanticacl.styles": {
+			"styles": "ext.semanticacl.styles.css"
+		}
 	},
 	"config": {
 		"SemanticACLWhitelistIPs": {
@@ -48,7 +61,18 @@
 	"Hooks": {
 		"APIAfterExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onAPIAfterExecute",
 		"ApiOpenSearchSuggest": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiOpenSearchSuggest",
+		"ContributionsLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onContributionsLineEnding",
+		"DeletedContributionsLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onDeletedContributionsLineEnding",
+		"ApiFeedContributions::feedItem": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiFeedContributions__feedItem",
+		"OldChangesListRecentChangesLine": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onOldChangesListRecentChangesLine",
+		"EnhancedChangesListModifyLineData": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onEnhancedChangesListModifyLineData",
+		"EnhancedChangesListModifyBlockLineData": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onEnhancedChangesListModifyBlockLineData",
+		"FetchChangesList": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onFetchChangesList",
+		"LogEventsListLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onLogEventsListLineEnding",
+		"NewPagesLineEnding": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onNewPagesLineEnding",
 		"ApiCheckCanExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onApiCheckCanExecute",
+		"RestCheckCanExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onRestCheckCanExecute",
+		"SpecialPageBeforeExecute": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSpecialPageBeforeExecute",
 		"SMW::Property::initProperties": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSMWPropertyinitProperties",
 		"SMW::Store::AfterQueryResultLookupComplete": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onSMWStoreAfterQueryResultLookupComplete",
 		"BadImage": "MediaWiki\\Extension\\SemanticACL\\SemanticACL::onBadImage",
